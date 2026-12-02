@@ -12,11 +12,11 @@ on:
         required: false
         default: 'ExFsx'
       target_commit:
-        description: 'Commit SHA (optional, overrides branch)'
+        description: 'Commit SHA (optional)'
         required: false
         default: ''
       cleanup_keep:
-        description: 'Completed runs to keep'
+        description: 'Runs to keep'
         required: false
         default: '0'
       tag:

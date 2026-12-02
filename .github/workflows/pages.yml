@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       project:
-        description: Cloudflare Pages project
+        description: Cloudflare Pages
         required: true
         default: ashrexcue
       repo:
-        description: GitHub repo (owner/name)
+        description: GitHub repo
         required: true
         default: RipperHybrid/Websites
       branch:
@@ -16,7 +16,7 @@ on:
         required: true
         default: ashrexcue
       cf_branch:
-        description: Cloudflare production branch
+        description: Cloudflare branch
         required: true
         default: main
 

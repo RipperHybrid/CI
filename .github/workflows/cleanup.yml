@@ -17,23 +17,31 @@ on:
         required: false
         default: 'RipperHybrid/CI'
       run_id:
-        description: 'Run ID (actions/both only)'
+        description: 'Run ID'
         required: false
         default: ''
       branch:
-        description: 'Branch (actions/both only)'
+        description: 'Branch'
         required: false
         default: 'Master'
       keep:
-        description: 'Runs to keep (actions/both only)'
+        description: 'Runs to keep'
         required: false
         default: '2'
+      clean_failed:
+        description: 'Clean failed runs'
+        type: choice
+        required: false
+        default: 'true'
+        options:
+          - 'false'
+          - 'true'
       releases_to_delete:
         description: 'Delete releases: X = oldest, +X = newest, -1 = all'
         required: false
         default: ''
       delete_tags:
-        description: 'Also delete git tag (releases/both only)'
+        description: 'Delete git tag'
         type: choice
         required: true
         default: 'true'
@@ -41,7 +49,7 @@ on:
           - 'true'
           - 'false'
       release:
-        description: 'Publish the build release from run_id'
+        description: 'Publish build release'
         type: choice
         required: false
         default: 'false'
@@ -286,7 +294,8 @@ jobs:
             const releaseRequested = String(inputs.release || 'false').toLowerCase() === 'true';
             const releaseSucceeded = '${{ needs.release.result }}' === 'success';
             const targetRunId = Number(inputs.run_id);
-            core.info(`cleanup=${inputs.cleanup || '(empty)'} repo=${inputs.repo || '(default)'} branch=${branch || '(all)'} keep=${keep} release=${releaseRequested} run_id=${targetRunId || '(latest)'}`);
+            const cleanFailed = String(inputs.clean_failed || 'false').toLowerCase() === 'true';
+            core.info(`cleanup=${inputs.cleanup || '(empty)'} repo=${inputs.repo || '(default)'} branch=${branch || '(all)'} keep=${keep} clean_failed=${cleanFailed} release=${releaseRequested} run_id=${targetRunId || '(latest)'}`);
 
             let target, owner, repo, isSelfRepo, runId, runs;
             try {
@@ -335,12 +344,14 @@ jobs:
               }
 
               const listParams = { owner, repo, per_page: 100 };
-              if (branch) listParams.branch = branch;
-
-              runs = await github.paginate(
+              const allRuns = await github.paginate(
                 github.rest.actions.listWorkflowRunsForRepo,
                 listParams
               );
+              runs = branch
+                ? allRuns.filter(run => run.head_branch === branch)
+                : allRuns;
+              core.info(`Fetched ${allRuns.length} runs, ${runs.length} on ${branch || 'all branches'}.`);
             } catch (e) {
               core.setFailed(`Purge setup failed, deleting nothing: ${e.message}`);
               return;
@@ -358,7 +369,9 @@ jobs:
               (run.path || '').startsWith('.github/workflows/cleanup.yml') || run.name === 'Cleanup';
             const keptFailedCleanup = [];
             let deleted = 0;
+            let failed = 0;
             const lines = [];
+            core.info(`Workflow groups: ${byWorkflow.size}.`);
             for (const [workflowId, group] of byWorkflow) {
               group.sort((a, b) =>
                 b.created_at.localeCompare(a.created_at) || b.run_number - a.run_number
@@ -367,7 +380,7 @@ jobs:
               lines.push(`### ${name} - keeping ${Math.min(keep, group.length)} of ${group.length}`);
               for (let i = 0; i < group.length; i++) {
                 const run = group[i];
-                if (isCleanupRun(run) && run.conclusion !== 'success') {
+                if (isCleanupRun(run) && run.conclusion !== 'success' && !cleanFailed) {
                   keptFailedCleanup.push(`#${run.run_number} (${run.conclusion || 'no conclusion'}, ${run.created_at})`);
                   lines.push(`- kept failed Cleanup #${run.run_number} (${run.conclusion || 'no conclusion'})`);
                   continue;
@@ -384,14 +397,20 @@ jobs:
                 try {
                   await github.rest.actions.deleteWorkflowRun({ owner, repo, run_id: run.id });
                   deleted++;
+                  core.info(`Deleted #${run.run_number} (${run.created_at})`);
                   lines.push(`- deleted #${run.run_number} (${run.created_at})`);
                 } catch (e) {
+                  failed++;
+                  core.warning(`Failed to delete #${run.run_number}: ${e.message}`);
                   lines.push(`- failed to delete #${run.run_number}: ${e.message}`);
                 }
               }
             }
 
-            if (byWorkflow.size === 0) lines.push('No completed runs found to clean.');
+            if (byWorkflow.size === 0) {
+              core.info('No completed runs found to clean.');
+              lines.push('No completed runs found to clean.');
+            }
             if (keptFailedCleanup.length) {
               lines.push('');
               lines.push('### Failed Cleanup runs kept');
@@ -400,10 +419,12 @@ jobs:
 
             await core.summary
               .addHeading(`Workflow run cleanup - ${target}`)
-              .addRaw(`Branch filter: ${branch || 'all'} • Keep per workflow: ${keep} • Deleted: ${deleted}`)
+              .addRaw(`Branch filter: ${branch || 'all'} • Keep per workflow: ${keep} • Clean failed: ${cleanFailed} • Deleted: ${deleted}`)
               .addSeparator()
               .addRaw(lines.join('\n'))
               .write();
+
+            if (failed) core.setFailed(`Failed to delete ${failed} workflow run(s).`);
 
       - name: Purge old releases (oldest first)
         if: ${{ (inputs.cleanup || 'actions') == 'releases' || (inputs.cleanup || 'actions') == 'both' }}

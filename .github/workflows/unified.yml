@@ -25,15 +25,15 @@ on:
           - Master
           - custom
       custom_repo:
-        description: 'For repo=custom only (repo name or owner/repo)'
+        description: 'For repo only'
         required: false
         default: ''
       custom_branch:
-        description: 'For branch=custom only'
+        description: 'For branch only'
         required: false
         default: ''
       target_commit:
-        description: 'SHA (overrides branch)'
+        description: 'Commit SHA (optional)'
         required: false
         default: ''
       cleanup_keep:
@@ -41,7 +41,7 @@ on:
         required: false
         default: '0'
       prefix:
-        description: 'Name (default: module.prop name)'
+        description: 'Name'
         required: false
         default: ''
       tag:

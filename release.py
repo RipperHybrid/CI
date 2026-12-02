@@ -145,7 +145,7 @@ def cmd_metadata(args):
 
     gh_output("name", prefix)
     gh_output("version", version)
-    gh_output("filename", f"{prefix}_{version}_{commit_short}_by_{owner}.zip")
+    gh_output("filename", f"{slugify(prefix)}_{version}_{commit_short}_by_{owner}.zip")
 
 
 def read_template(args, kind):
