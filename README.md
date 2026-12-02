@@ -24,6 +24,7 @@ Finished runs get deleted, so the Actions tab stays empty on purpose.
 | **Cleanup** | Purges old runs and releases. |
 | **Toolkit** | Compiles static aarch64 binaries (bash, jq, zip, inotify, abx). |
 | **Overlayfsx** | Rust build for the overlayfsx module. |
+| **ZCleaner** | Builds the private Zygisk-Cleaner Gradle module (debug or release). |
 | **Pages** | Deploys to Cloudflare Pages. |
 
 ## Unified CI

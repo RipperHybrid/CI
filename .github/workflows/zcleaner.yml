@@ -1,0 +1,168 @@
+name: ZCleaner
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: 'Source repo'
+        required: false
+        default: 'RipperHybrid/Zygisk-Cleaner'
+      target_branch:
+        description: 'Branch'
+        required: false
+        default: 'Master'
+      target_commit:
+        description: 'Commit SHA (optional)'
+        required: false
+        default: ''
+      cleanup_keep:
+        description: 'Runs to keep'
+        required: false
+        default: '0'
+      tag:
+        description: 'Build tag'
+        type: choice
+        required: true
+        default: 'dev'
+        options:
+          - dev
+          - release
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout runner
+        uses: actions/checkout@v5
+
+      - name: Checkout source
+        id: src
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.target_commit != '' && inputs.target_commit || inputs.target_branch }}
+          token: ${{ secrets.GHTOKEN }}
+          fetch-depth: 0
+          submodules: recursive
+          path: src
+
+      - name: Metadata
+        id: metadata
+        working-directory: src
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          TARGET_COMMIT: ${{ inputs.target_commit }}
+        run: |
+          PROP_FILE=$(find . -type f -name "module.prop" ! -path "*/target/*" | head -n 1)
+          if [ -z "$PROP_FILE" ]; then
+            echo "::error::module.prop not found"
+            exit 1
+          fi
+          python3 ../release.py metadata --module-prop "$PROP_FILE" --prefix "Zygisk Cleaner"
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Build with Gradle
+        working-directory: src
+        run: |
+          if [ "${{ inputs.tag }}" = "release" ]; then
+            ./gradlew moduleZipRelease
+          else
+            ./gradlew moduleZipDebug
+          fi
+
+      - name: Prepare zip
+        id: prep
+        if: ${{ steps.src.outcome == 'success' }}
+        working-directory: src
+        run: |
+          ZIP_NAME="${{ steps.metadata.outputs.filename }}"
+          if [ "${{ inputs.tag }}" = "release" ]; then
+            PATTERN='*-release.zip'
+          else
+            PATTERN='*-debug.zip'
+          fi
+          ZIP_SRC=$(find module/build/outputs/zip -maxdepth 1 -type f -name "$PATTERN" | head -n 1)
+          if [ -z "$ZIP_SRC" ]; then
+            echo "::error::build zip not found for tag ${{ inputs.tag }}"
+            exit 1
+          fi
+          cp "$ZIP_SRC" "$GITHUB_WORKSPACE/$ZIP_NAME"
+
+      - name: Write metadata
+        id: write_metadata
+        if: ${{ always() && steps.src.outcome == 'success' }}
+        working-directory: src
+        env:
+          VERSION: ${{ steps.metadata.outputs.version }}
+          FILENAME: ${{ steps.metadata.outputs.filename }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ID: ${{ github.run_id }}
+          NAME: ${{ steps.metadata.outputs.name }}
+          TAG: ${{ inputs.tag }}
+          BRANCH: ${{ inputs.target_branch }}
+          SOURCE_REPO: ${{ inputs.source_repo }}
+        run: |
+          if [ -z "$VERSION" ] || [ -z "$NAME" ] || [ -z "$FILENAME" ]; then
+            echo "::error::missing version, name, or filename metadata"
+            exit 1
+          fi
+          jq -n \
+            --arg commit_msg "$(git log -1 --pretty=%B)" \
+            --arg commit_hash "$(git rev-parse HEAD)" \
+            --arg commit_short "$(git rev-parse --short HEAD)" \
+            --arg commit_no "$(git rev-list --count HEAD)" \
+            --arg run_number "$RUN_NUMBER" \
+            --arg run_id "$RUN_ID" \
+            --arg version "$VERSION" \
+            --arg name "$NAME" \
+            --arg tag "$TAG" \
+            --arg branch "$BRANCH" \
+            --arg source_repo "$SOURCE_REPO" \
+            --arg filename "$FILENAME" \
+            '{commit_msg: $commit_msg, commit_hash: $commit_hash, commit_short: $commit_short, commit_no: $commit_no, run_number: $run_number, run_id: $run_id, version: $version, name: $name, tag: $tag, branch: $branch, source_repo: $source_repo, filename: $filename}' \
+            > "$GITHUB_WORKSPACE/metadata.json"
+
+      - name: Upload build output
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-output
+          path: |
+            ${{ steps.metadata.outputs.filename }}
+            metadata.json
+          if-no-files-found: ignore
+          overwrite: true
+          compression-level: 0
+
+      - name: Dispatch Cleanup
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GHTOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          REF: ${{ github.ref_name }}
+          KEEP: ${{ inputs.cleanup_keep }}
+          RELEASE: ${{ steps.write_metadata.outcome == 'success' && 'true' || 'false' }}
+        run: |
+          gh workflow run cleanup.yml --repo "$REPO" \
+            -f "cleanup=actions" \
+            -f "repo=$REPO" \
+            -f "run_id=$RUN_ID" \
+            -f "branch=$REF" \
+            -f "keep=$KEEP" \
+            -f "release=$RELEASE" \
+          || echo "::warning::cleanup dispatch failed (build unaffected)"

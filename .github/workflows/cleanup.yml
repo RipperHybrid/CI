@@ -274,7 +274,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Purge old workflow runs
-        if: ${{ inputs.cleanup == 'actions' || inputs.cleanup == 'both' }}
+        if: ${{ (inputs.cleanup || 'actions') == 'actions' || (inputs.cleanup || 'actions') == 'both' }}
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.GHTOKEN }}
@@ -286,6 +286,7 @@ jobs:
             const releaseRequested = String(inputs.release || 'false').toLowerCase() === 'true';
             const releaseSucceeded = '${{ needs.release.result }}' === 'success';
             const targetRunId = Number(inputs.run_id);
+            core.info(`cleanup=${inputs.cleanup || '(empty)'} repo=${inputs.repo || '(default)'} branch=${branch || '(all)'} keep=${keep} release=${releaseRequested} run_id=${targetRunId || '(latest)'}`);
 
             let target, owner, repo, isSelfRepo, runId, runs;
             try {
@@ -405,7 +406,7 @@ jobs:
               .write();
 
       - name: Purge old releases (oldest first)
-        if: ${{ inputs.cleanup == 'releases' || inputs.cleanup == 'both' }}
+        if: ${{ (inputs.cleanup || 'actions') == 'releases' || (inputs.cleanup || 'actions') == 'both' }}
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.GHTOKEN }}
