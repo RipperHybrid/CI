@@ -5,10 +5,22 @@ A public GitHub Actions runner that builds private repositories, publishes relea
 ## How it works
 
 1. A build workflow checks out the private source repo using `GHTOKEN`.
-2. It runs `release.py metadata` to resolve version info, optionally patch `module.prop`, write `metadata.json`, and bundle optional config, banner, and changelog files.
-3. Based on `run_cleanup` (`auto`, `true`, or `false`):
-   - `false`: publishes the GitHub release and Telegram post directly in the build job and keeps the Actions run intact.
-   - `true`: uploads `build-output` and dispatches `cleanup.yml` to publish deferred with zipped run logs attached, then purges old workflow runs.
+2. It runs `release.py metadata` to collect version info, notes, assets, and settings into a temporary `metadata.json` (plus `release-bundle/`).
+3. It runs `release.py publish` to create the GitHub release, upload assets, and send the Telegram post. Based on `run_cleanup` (`auto`, `true`, or `false`):
+   - `false`: runs `publish` directly in the build job and keeps the Actions run intact (no log zip attached).
+   - `true`: uploads `build-output` and dispatches `cleanup.yml`, which waits for the build to finish, downloads the run log zip, runs `publish`, and purges old workflow runs.
+
+### What is what
+
+| Piece | Required? | What it does |
+| --- | --- | --- |
+| `.github/resources/release.json` | Optional | Default settings stored in your source repo (templates, buttons, Telegram mode, etc.). Skip it if you pass flags in the workflow. |
+| `release.py metadata` / `metadata.json` | Required (in CI) | Temporary per-run snapshot passed from the build job to `publish`. Created during CI, not stored in your repo. |
+| `release.py publish` | Required (in CI) | Reads `metadata.json` and built files, publishes the GitHub release, and posts to Telegram. |
+
+Settings precedence: `publish` flags > `metadata` flags > `.github/resources/release.json` > built-in defaults.
+
+When `telegram_mode` is `document` (or `auto` on failure), Telegram sends the build zip on success, or falls back to the zipped run log if the run failed or no build zip was produced.
 
 ## Workflows
 
@@ -23,7 +35,7 @@ A public GitHub Actions runner that builds private repositories, publishes relea
 
 ## Usage
 
-Everything works directly with CLI flags on `release.py` (no config file required in your repo). Flags passed to `metadata` are stored in `metadata.json`, so deferred publishing works with zero config files too. Precedence: `publish flags > metadata flags > .github/resources/release.json > defaults`.
+Everything works directly with CLI flags on `release.py` (no `release.json` needed). Flags passed to `metadata` are saved into `metadata.json`, so deferred publishing works without any config file in the source repo.
 
 <details>
 <summary><b>CLI flags and direct example</b></summary>
@@ -59,54 +71,40 @@ python3 release.py publish \
 <details>
 <summary><b>Optional .github/resources/release.json</b></summary>
 
-If a repository prefers keeping defaults in git, `.github/resources/release.json` is picked up automatically when present:
+Keep only the fields you want to change. Set it once and leave it alone: `{version}`, `{version_code}`, and `filename` (like `"{slug}_{version}.zip"`) update automatically on version bumps (`10.0` to `10.1`), and `"telegram"` is just the send mode (`auto`, `document`, `photo`, `photo_and_document`, `message`, `none`), not a filename. Buttons with empty URLs are hidden automatically.
 
 ```json
 {
   "name": "My Module",
-  "cleanup": false,
-  "version_source": "json:update.json",
-  "patch_module_prop": false,
-  "title_template": "{name} - {version}",
-  "filename_template": "{slug}_{version}_{version_code}.zip",
-  "tag_template": "v{version}",
-  "on_tag_exists": "skip",
-  "edit_footer": "- Edited: {date} {time}",
-  "notify_on_skip": false,
-  "body_source": "changelog",
-  "changelog_file": "changelog.md",
-  "changelog_latest": true,
-  "notes_source": "changelog",
-  "banner": ".github/resources/banner.png",
-  "telegram_mode": "document",
-  "chat_env": "MAIN_BUILDS",
-  "show_title": true,
-  "truncate_mode": "smart",
-  "footer_label": "Full Changelog",
-  "footer_url": "{changelog_url}",
-  "gitlab_repo": "RipperHybrid/MyModule",
-  "meta_fields": [
-    {"label": "Repo", "value": "{repo_name} [{branch}]"},
-    {"label": "Version", "value": "{version}"},
-    {"label": "Build", "value": "{build_label}"},
-    {"label": "Build Time", "value": "{runtime}"}
-  ],
+  "title": "{name} - {version}",
+  "tag": "v{version}",
+  "body": "changelog",
+  "telegram": "document",
+  "chat": "main",
+  "gitlab": "RipperHybrid/MyModule",
+  "meta": {
+    "Repo": "{repo_name} [{branch}]",
+    "Version": "{version}",
+    "Build": "{build_label}",
+    "Build Time": "{runtime}"
+  },
   "buttons": [
-    [{"text": "Download", "url": "{release_url}", "when": "has_release"}],
-    [
-      {"text": "Changelog", "url": "{changelog_url}", "when": "has_changelog"},
-      {"text": "Logs", "url": "{logs_url}", "when": "has_logs"}
-    ],
-    [
-      {"text": "GitHub", "url": "{repo_url}"},
-      {"text": "GitLab", "url": "{gitlab_url}", "when": "has_gitlab"}
-    ]
-  ],
-  "vars": {}
+    ["Download={release_url}"],
+    ["Changelog={changelog_url}", "Logs={logs_url}"],
+    ["GitHub={repo_url}", "GitLab={gitlab_url}"]
+  ]
 }
 ```
 
-Set `"meta_fields": []` or `"show_title": false` to omit those parts from the Telegram post. Set `"truncate_mode": "char"` for character-boundary truncation instead of section-aware `"smart"` truncation.
+Short aliases supported in `release.json`:
+- `title` (`title_template`), `tag` (`tag_template`), `filename` (`filename_template`)
+- `notes` (`notes_template`), `tg` (`tg_template`), `body` (`body_source`), `changelog` (`changelog_file`)
+- `telegram` (`telegram_mode`), `chat` (`chat_env`, accepts `test`/`main` or `TEST_BUILDS`/`MAIN_BUILDS`)
+- `gitlab` (`gitlab_repo`), `version` (`version_source`), `patch_prop` (`patch_module_prop`)
+- `meta` (`meta_fields`): object (`{"Label": "Value"}`), list of `"Label=Value"`, or list of `{"label", "value", "when"}` objects (`{}` or `[]` hides metadata)
+- `buttons`: list of `"Text=URL|Text2=URL2"`, list of `["Text=URL", "Text2=URL2"]`, or full objects with `when` conditions
+
+Full keys (`cleanup`, `on_tag_exists`, `edit_footer`, `notify_on_skip`, `changelog_latest`, `notes_source`, `banner`, `show_title`, `truncate_mode`, `footer_label`, `footer_url`, `vars`) continue to work as well.
 
 </details>
 

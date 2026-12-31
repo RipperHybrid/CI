@@ -591,7 +591,40 @@ jobs:
             state_line "mke2fs" "${MKE2FS_OK:-}" "${MKE2FS_ATTEMPTED:-}" "${MKE2FS_VERIFY:-}" "${MKE2FS_VER:-}" "${MKE2FS_SIZE:-}" "${MKE2FS_BUILD_TIME:-n/a}" "${MKE2FS_LINKING:-}"
           } > "$GITHUB_WORKSPACE/tg_notes.md"
 
-          BUTTONS='[[{"text":"GitHub","url":"{release_url}","when":"has_release"},{"text":"GitLab","url":"{gitlab_release_url}","when":"has_gitlab"}],[{"text":"Logs","url":"{logs_url}","when":"has_logs"},{"text":"Repo","url":"{repo_url}"}]]'
+          ALL_OK=true
+          for ok_var in \
+            WEAPONX_OK INOTIFYWAIT_OK INOTIFYWATCH_OK JQ_OK ZIP_OK ABX_OK \
+            MKFS_FAT_OK MKFS_EXFAT_OK MKFS_NTFS_OK MKE2FS_OK; do
+            if [ "${!ok_var:-false}" != "true" ]; then
+              ALL_OK=false
+            fi
+          done
+          for verify_var in \
+            BASH_VERIFY INOTIFY_WAIT_VERIFY INOTIFY_WATCH_VERIFY JQ_VERIFY ZIP_VERIFY ABX_VERIFY \
+            MKFS_FAT_VERIFY MKFS_EXFAT_VERIFY MKFS_NTFS_VERIFY MKE2FS_VERIFY; do
+            if [ "${!verify_var:-}" = "false" ]; then
+              ALL_OK=false
+            fi
+          done
+          for bin in weaponx inotifywait inotifywatch jq zip abx mkfs.fat mkfs.exfat mkfs.ntfs mke2fs; do
+            if [ ! -f "$GITHUB_WORKSPACE/out/$bin" ]; then
+              ALL_OK=false
+            fi
+          done
+
+          BUNDLE_ZIP=""
+          if [ "$ALL_OK" = "true" ]; then
+            BUNDLE_ZIP="toolkit-${BUILD_VERSION}.zip"
+            ZIP_FILES=()
+            for bin in weaponx inotifywait inotifywatch jq zip abx mkfs.fat mkfs.exfat mkfs.ntfs mke2fs THIRD_PARTY_NOTICES.txt; do
+              if [ -f "$GITHUB_WORKSPACE/out/$bin" ]; then
+                ZIP_FILES+=("$GITHUB_WORKSPACE/out/$bin")
+              fi
+            done
+            rm -f "$GITHUB_WORKSPACE/$BUNDLE_ZIP"
+            zip -j -9 "$GITHUB_WORKSPACE/$BUNDLE_ZIP" "${ZIP_FILES[@]}"
+            echo "BUNDLE_ZIP=$BUNDLE_ZIP" >> "$GITHUB_ENV"
+          fi
 
           ARGS=(
             metadata
@@ -599,22 +632,18 @@ jobs:
             --source-repo "$SOURCE_REPO"
             --branch "$TARGET_BRANCH"
             --target-commit "$TARGET_COMMIT"
-            --no-filename
             --trigger "${TRIGGER_TYPE:-${{ github.event_name }}}"
             --run-cleanup "$RUN_CLEANUP_INPUT"
-            --title-template "Android ARM64 Static Toolkit - {date}"
-            --tag-template "toolkit-{version}"
-            --notes-template "{body}"
-            --meta-field "Trigger={trigger}"
-            --meta-field "Date={date}"
-            --meta-field "Time={time}"
-            --meta-field "Build Time={runtime}"
-            --buttons "$BUTTONS"
             --var "gitlab_release_url=${GITLAB_RELEASE_URL:-}"
             --tg-notes-file "$GITHUB_WORKSPACE/tg_notes.md"
             --write-json "$GITHUB_WORKSPACE/metadata.json"
             --bundle-dir "$GITHUB_WORKSPACE/release-bundle"
           )
+          if [ -n "$BUNDLE_ZIP" ] && [ -f "$GITHUB_WORKSPACE/$BUNDLE_ZIP" ]; then
+            ARGS+=(--filename "$BUNDLE_ZIP" --asset "$BUNDLE_ZIP")
+          else
+            ARGS+=(--no-filename)
+          fi
           if [ -n "${BUILD_VERSION:-}" ]; then
             ARGS+=(--version "$BUILD_VERSION")
           fi
@@ -660,6 +689,9 @@ jobs:
               ARGS+=(--assets "$GITHUB_WORKSPACE/$bin")
             fi
           done
+          if [ -n "${BUNDLE_ZIP:-}" ] && [ -f "$GITHUB_WORKSPACE/$BUNDLE_ZIP" ]; then
+            ARGS+=(--assets "$GITHUB_WORKSPACE/$BUNDLE_ZIP" --zip "$GITHUB_WORKSPACE/$BUNDLE_ZIP")
+          fi
           python3 release.py "${ARGS[@]}"
 
       - name: Upload build output
@@ -679,6 +711,7 @@ jobs:
             mkfs.ntfs
             mke2fs
             THIRD_PARTY_NOTICES.txt
+            toolkit-*.zip
             metadata.json
             release-bundle
           if-no-files-found: ignore

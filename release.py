@@ -131,6 +131,83 @@ def gh_output(key, value):
         handle.write(f"{key}={text}\n")
 
 
+CONFIG_ALIASES = (
+    ("title", "title_template"),
+    ("tag", "tag_template"),
+    ("filename", "filename_template"),
+    ("notes", "notes_template"),
+    ("tg", "tg_template"),
+    ("body", "body_source"),
+    ("changelog", "changelog_file"),
+    ("telegram", "telegram_mode"),
+    ("chat", "chat_env"),
+    ("gitlab", "gitlab_repo"),
+    ("meta", "meta_fields"),
+    ("version", "version_source"),
+    ("patch_prop", "patch_module_prop"),
+)
+
+
+def normalize_meta_fields(raw):
+    if isinstance(raw, dict):
+        return [{"label": str(k).strip(), "value": str(v).strip()} for k, v in raw.items() if str(k).strip()]
+    if not isinstance(raw, list):
+        return raw
+    normalized = []
+    for entry in raw:
+        if isinstance(entry, dict):
+            normalized.append(entry)
+        elif isinstance(entry, str) and "=" in entry:
+            label, value = entry.split("=", 1)
+            if label.strip():
+                normalized.append({"label": label.strip(), "value": value.strip()})
+    return normalized
+
+
+def normalize_buttons(raw):
+    if not isinstance(raw, list):
+        return raw
+    rows = []
+    for entry in raw:
+        if isinstance(entry, str):
+            row = []
+            for part in entry.split("|"):
+                part = part.strip()
+                if "=" not in part:
+                    continue
+                text, url = part.split("=", 1)
+                if text.strip() and url.strip():
+                    row.append({"text": text.strip(), "url": url.strip()})
+            if row:
+                rows.append(row)
+        elif isinstance(entry, list):
+            row = []
+            for btn in entry:
+                if isinstance(btn, dict):
+                    row.append(btn)
+                elif isinstance(btn, str) and "=" in btn:
+                    text, url = btn.split("=", 1)
+                    if text.strip() and url.strip():
+                        row.append({"text": text.strip(), "url": url.strip()})
+            if row:
+                rows.append(row)
+    return rows
+
+
+def normalize_config(raw):
+    if not isinstance(raw, dict):
+        return {}
+    cfg = dict(raw)
+    for short_key, full_key in CONFIG_ALIASES:
+        if short_key in cfg and full_key not in cfg:
+            cfg[full_key] = cfg[short_key]
+    if "meta_fields" in cfg:
+        cfg["meta_fields"] = normalize_meta_fields(cfg["meta_fields"])
+    if "buttons" in cfg:
+        cfg["buttons"] = normalize_buttons(cfg["buttons"])
+    return cfg
+
+
 def load_json(path):
     if not path or not os.path.isfile(path):
         return {}
@@ -1004,8 +1081,8 @@ def resolve_chat_id(config):
         return test_id
     if target == "test":
         return test_id
-    cfg_env = str((config or {}).get("chat_env") or "TEST_BUILDS").strip().upper()
-    if cfg_env == "MAIN_BUILDS" and main_id:
+    cfg_env = str((config or {}).get("chat_env") or "TEST_BUILDS").strip().lower()
+    if cfg_env in ("main", "main_builds") and main_id:
         return main_id
     return test_id or main_id
 
@@ -1046,7 +1123,7 @@ def cmd_metadata(args):
     commit_msg = run_git(["log", "-1", "--pretty=%B"])
 
     config_path = args.config or find_first_existing(DEFAULT_CONFIG_PATHS)
-    config = load_json(config_path)
+    config = normalize_config(load_json(config_path))
     meta_overrides = collect_cli_overrides(args)
     if meta_overrides:
         config = dict(config)
@@ -1386,10 +1463,10 @@ def cmd_publish(args):
             if found:
                 config_path = found
                 break
-    config = load_json(config_path)
+    config = normalize_config(load_json(config_path))
     if isinstance(meta.get("overrides"), dict) and meta["overrides"]:
         merged = dict(config)
-        merged.update(meta["overrides"])
+        merged.update(normalize_config(meta["overrides"]))
         config = merged
     cli_overrides = collect_cli_overrides(args)
     if cli_overrides:
@@ -1592,14 +1669,43 @@ def cmd_publish(args):
 
         zip_path = ""
         if args.status == "success":
-            candidate_zip = args.zip
-            if not candidate_zip:
+            zip_candidates = []
+            if args.zip:
+                zip_candidates.append(args.zip)
+            for env_key in ("ZIP_PATH", "BUNDLE_ZIP"):
+                env_val = os.environ.get(env_key, "").strip()
+                if env_val:
+                    zip_candidates.append(env_val)
+            meta_filename = str(meta.get("filename") or "").strip()
+            if meta_filename and meta_filename.lower().endswith(".zip"):
+                zip_candidates.append(meta_filename)
+
+            for cand in zip_candidates:
+                if os.path.isfile(cand):
+                    zip_path = cand
+                    break
+                matched = next(
+                    (p for p in release_files if os.path.basename(p) == os.path.basename(cand) and os.path.isfile(p)),
+                    "",
+                )
+                if matched:
+                    zip_path = matched
+                    break
+                found = resolve_file_candidate(cand, search_dirs)
+                if found:
+                    zip_path = found
+                    break
+
+            if not zip_path:
                 for path in release_files:
-                    if path.endswith(".zip") and path != log_archive_path:
-                        candidate_zip = path
+                    if path.lower().endswith(".zip") and os.path.abspath(path) != os.path.abspath(log_archive_path or ""):
+                        zip_path = path
                         break
-            if candidate_zip and os.path.isfile(candidate_zip):
-                zip_path = candidate_zip
+
+        doc_path = zip_path
+        if not doc_path and log_archive_path and os.path.isfile(log_archive_path):
+            if args.status != "success" or tg_mode == "document":
+                doc_path = log_archive_path
 
         tg_source = (args.body_source or os.environ.get("BODY_SOURCE", "") or str(config.get("tg_source") or "")).strip()
         if args.msg_file and os.path.isfile(args.msg_file):
@@ -1631,7 +1737,7 @@ def cmd_publish(args):
         if effective_mode == "auto":
             if banner_path:
                 effective_mode = "photo"
-            elif zip_path:
+            elif doc_path:
                 effective_mode = "document"
             else:
                 effective_mode = "message"
@@ -1697,10 +1803,10 @@ def cmd_publish(args):
             else:
                 telegram_ok = photo_ok
                 telegram_description = photo_detail
-        elif effective_mode == "document" and zip_path:
-            if os.path.getsize(zip_path) > TELEGRAM_DOC_LIMIT:
+        elif effective_mode == "document" and doc_path:
+            if os.path.getsize(doc_path) > TELEGRAM_DOC_LIMIT:
                 telethon_ok, telethon_detail = telegram_send_large_document_telethon(
-                    bot_token, chat_id, zip_path, caption, keyboard,
+                    bot_token, chat_id, doc_path, caption, keyboard,
                 )
                 if telethon_ok:
                     telegram_ok, telegram_description = True, ""
@@ -1716,7 +1822,7 @@ def cmd_publish(args):
                     telegram_description = " ".join(p for p in (telethon_detail, msg_detail) if p)
             else:
                 telegram_ok, telegram_description = telegram_send_document(
-                    bot_token, chat_id, zip_path, caption, keyboard,
+                    bot_token, chat_id, doc_path, caption, keyboard,
                 )
                 if not telegram_ok:
                     telegram_ok, telegram_description = telegram_send_message(

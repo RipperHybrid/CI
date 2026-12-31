@@ -97,14 +97,18 @@ jobs:
           SOURCE_REPO: ${{ env.SOURCE_REPO }}
         run: |
           set -euo pipefail
-          PROP_FILE=$(find . -type f -name "module.prop" ! -path "*/target/*" | head -n 1 || true)
+          PROP_FILE=""
+          if [ -f "metamodule/module.prop" ]; then
+            PROP_FILE="metamodule/module.prop"
+          else
+            PROP_FILE=$(find . -type f -name "module.prop" ! -path "*/target/*" | head -n 1 || true)
+          fi
           if [ -z "$PROP_FILE" ]; then
             echo "::error::module.prop not found"
             exit 1
           fi
           python3 ../release.py metadata \
             --module-prop "$PROP_FILE" \
-            --prefix "Meta-Overlayfsx" \
             --source-repo "$SOURCE_REPO" \
             --branch "$TARGET_BRANCH" \
             --target-commit "$TARGET_COMMIT" \
