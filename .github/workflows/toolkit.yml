@@ -15,6 +15,24 @@ on:
         description: 'Commit SHA (optional)'
         required: false
         default: ''
+      chat:
+        description: 'Telegram target chat'
+        type: choice
+        required: true
+        default: 'auto'
+        options:
+          - auto
+          - test
+          - main
+      run_cleanup:
+        description: 'Cleanup runs (auto = repo config, false = publish directly)'
+        type: choice
+        required: true
+        default: 'auto'
+        options:
+          - 'auto'
+          - 'true'
+          - 'false'
       cleanup_keep:
         description: 'Runs to keep'
         required: false
@@ -26,730 +44,661 @@ permissions:
   contents: read
 
 env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  SOURCE_REPO: ${{ github.event.inputs.source_repo || 'RipperHybrid/ToolKit' }}
-  TARGET_BRANCH: ${{ github.event.inputs.target_branch || 'Master' }}
-  TARGET_COMMIT: ${{ github.event.inputs.target_commit || '' }}
-  CLEANUP_KEEP: ${{ github.event.inputs.cleanup_keep || '0' }}
+  SOURCE_REPO: ${{ inputs.source_repo || 'RipperHybrid/ToolKit' }}
+  TARGET_BRANCH: ${{ inputs.target_branch || 'Master' }}
+  TARGET_COMMIT: ${{ inputs.target_commit || '' }}
+  CLEANUP_KEEP: ${{ inputs.cleanup_keep || '0' }}
+  CHAT_TARGET: ${{ inputs.chat || 'auto' }}
+  RUN_CLEANUP_INPUT: ${{ inputs.run_cleanup || 'auto' }}
 
 jobs:
   build-android-binaries:
     runs-on: ubuntu-latest
-
+    defaults:
+      run:
+        shell: bash
     env:
-      WEAPONDIR: ${{ github.workspace }}/weaponx
+      WEAPONDIR: ${{ github.workspace }}/weaponx-src
       INOTIFYDIR: ${{ github.workspace }}/inotify-tools
-      JQDIR: ${{ github.workspace }}/jq
+      JQDIR: ${{ github.workspace }}/jq-src
       ZIPDIR: ${{ github.workspace }}/zip30
 
     steps:
-    - name: Checkout runner
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
+      - name: Checkout runner
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-    - name: Checkout source
-      uses: actions/checkout@v4
-      with:
-        repository: ${{ env.SOURCE_REPO }}
-        ref: ${{ env.TARGET_COMMIT != '' && env.TARGET_COMMIT || env.TARGET_BRANCH }}
-        token: ${{ secrets.GHTOKEN }}
-        fetch-depth: 0
-        path: src
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.TARGET_COMMIT != '' && env.TARGET_COMMIT || env.TARGET_BRANCH }}
+          token: ${{ secrets.GHTOKEN }}
+          fetch-depth: 0
+          path: src
 
-    - name: Preflight GitLab Check
-      if: ${{ env.TARGET_COMMIT == '' }}
-      env:
-        GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
-      run: |
-        set -e
-        if [ -z "$GITLAB_TOKEN" ]; then
-          echo "::error::GITLAB_TOKEN secret is empty or not set"
-          exit 1
-        fi
-        if ! git ls-remote "https://oauth2:${GITLAB_TOKEN}@gitlab.com/RipperHybrid/ToolKit.git" > /dev/null 2>&1; then
-          echo "::error::Cannot reach gitlab.com/RipperHybrid/ToolKit.git with the provided GITLAB_TOKEN"
-          echo "::error::Check token scope (needs api + write_repository) and repo path"
-          exit 1
-        fi
-        echo "GitLab preflight OK"
+      - name: Set build metadata
+        run: |
+          set -euo pipefail
+          date +%s > /tmp/build_start_ts
+          echo "BUILD_DATE=$(date +'%Y-%m-%d')" >> "$GITHUB_ENV"
+          echo "BUILD_TIME=$(TZ='Asia/Kolkata' date +'%I:%M %p IST')" >> "$GITHUB_ENV"
+          SHORT_SHA=$(git -C src rev-parse --short HEAD)
+          echo "BUILD_VERSION=$(date +'%Y%m%d')-${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=toolkit-$(date +'%Y%m%d')-${SHORT_SHA}" >> "$GITHUB_ENV"
 
-    - name: Sync to GitLab
-      if: ${{ env.TARGET_COMMIT == '' }}
-      working-directory: src
-      env:
-        GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
-        TARGET_REPO: "gitlab.com/RipperHybrid/ToolKit.git"
-      run: |
-        git remote add gitlab https://oauth2:${GITLAB_TOKEN}@${TARGET_REPO} || true
-        git push gitlab --all --force
-        git push gitlab --tags --force
-
-    - name: Set environment variables & get versions
-      run: |
-        date +%s > /tmp/build_start_ts
-        echo "BUILD_DATE=$(date +'%Y-%m-%d')" >> $GITHUB_ENV
-        echo "BUILD_TIME=$(TZ='Asia/Kolkata' date +'%I:%M:%S %p IST')" >> $GITHUB_ENV
-        echo "BUILD_TAG=$(date +'%Y%m%d')-$(git -C src rev-parse --short HEAD)" >> $GITHUB_ENV
-        : > /tmp/toolkit_build.log
-
-        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-          echo "TRIGGER_TYPE=Manual" >> $GITHUB_ENV
-        elif [ "${{ github.event_name }}" = "schedule" ]; then
-          echo "TRIGGER_TYPE=Auto (Scheduled)" >> $GITHUB_ENV
-        else
-          echo "TRIGGER_TYPE=Auto (Push)" >> $GITHUB_ENV
-        fi
-
-        sudo apt-get update
-        sudo apt-get install -y curl python3-pip
-        pip3 install meson ninja
-
-        LATEST_BASH=$(curl -s https://ftp.gnu.org/gnu/bash/ | grep -oP 'bash-\K[0-9]+\.[0-9]+(?=\.tar\.gz)' | sort -V | tail -1)
-        echo "LATEST_VERSION=$LATEST_BASH" >> $GITHUB_ENV
-
-    - name: Install Build Tools, Cross-Compilers & Rust
-      run: |
-        sudo apt-get install -y build-essential wget tar xz-utils curl
-        sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user-static
-        sudo apt-get install -y autoconf automake libtool
-        sudo apt-get install -y python3
-
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-        source "$HOME/.cargo/env"
-        rustup target add aarch64-unknown-linux-gnu
-
-        echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-
-    - name: Setup Zig Compiler
-      uses: goto-bus-stop/setup-zig@v2
-      with:
-        version: 0.13.0
-        cache: false
-
-    - name: Configure & Compile inotify-tools
-      run: |
-        echo "INOTIFY_ATTEMPTED=true" >> $GITHUB_ENV
-        exec > >(tee -a /tmp/toolkit_build.log) 2>&1
-        source "$HOME/.cargo/env"
-
-        git clone https://github.com/inotify-tools/inotify-tools.git "$INOTIFYDIR"
-        cd "$INOTIFYDIR"
-
-        export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"
-
-        make TARGET=aarch64-unknown-linux-gnu ALL_STATIC=1
-
-        INOTIFY_OUT="$INOTIFYDIR/target/static/aarch64-unknown-linux-gnu/release"
-
-        aarch64-linux-gnu-strip --strip-all \
-          "$INOTIFY_OUT/inotifywait" \
-          "$INOTIFY_OUT/inotifywatch"
-
-        qemu-aarch64-static "$INOTIFY_OUT/inotifywait" -h > /dev/null || true
-
-        T=$SECONDS; echo "INOTIFY_BUILD_TIME=$((T/60))m $((T%60))s" >> $GITHUB_ENV
-        echo "INOTIFY_BIN_DIR=$INOTIFY_OUT" >> $GITHUB_ENV
-        echo "INOTIFYWAIT_OK=true" >> $GITHUB_ENV
-        echo "INOTIFYWATCH_OK=true" >> $GITHUB_ENV
-
-    - name: Download bash source
-      run: |
-        echo "BASH_ATTEMPTED=true" >> $GITHUB_ENV
-        exec > >(tee -a /tmp/toolkit_build.log) 2>&1
-        SOURCE_FILE="bash-${{ env.LATEST_VERSION }}.tar.gz"
-        for mirror in \
-          "https://ftp.gnu.org/gnu/bash/$SOURCE_FILE" \
-          "https://ftpmirror.gnu.org/bash/$SOURCE_FILE" \
-          "https://mirrors.kernel.org/gnu/bash/$SOURCE_FILE"
-        do
-          if wget --tries=3 --timeout=20 --waitretry=3 "$mirror" -O "$SOURCE_FILE"; then
-            break
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "TRIGGER_TYPE=Manual" >> "$GITHUB_ENV"
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "TRIGGER_TYPE=Scheduled" >> "$GITHUB_ENV"
           else
+            echo "TRIGGER_TYPE=${{ github.event_name }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Preflight GitLab Check
+        if: ${{ env.TARGET_COMMIT == '' }}
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GITLAB_TOKEN" ]; then
+            echo "::error::GITLAB_TOKEN secret is empty or not set"
+            exit 1
+          fi
+          if ! git ls-remote "https://oauth2:${GITLAB_TOKEN}@gitlab.com/RipperHybrid/ToolKit.git" > /dev/null 2>&1; then
+            echo "::error::Cannot reach gitlab.com/RipperHybrid/ToolKit.git with GITLAB_TOKEN"
+            exit 1
+          fi
+          echo "GitLab preflight OK"
+
+      - name: Sync to GitLab
+        if: ${{ env.TARGET_COMMIT == '' }}
+        working-directory: src
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          TARGET_REPO: "gitlab.com/RipperHybrid/ToolKit.git"
+        run: |
+          set -euo pipefail
+          git remote add gitlab "https://oauth2:${GITLAB_TOKEN}@${TARGET_REPO}" || true
+          git push gitlab --all --force
+          git push gitlab --tags --force
+
+      - name: Install build tools and cross-compilers
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential wget tar xz-utils unzip curl jq file pkg-config gettext \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user-static \
+            autoconf automake libtool python3 python3-pip \
+            dosfstools exfatprogs ntfs-3g e2fsprogs util-linux
+          pip3 install meson ninja
+
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-unknown-linux-gnu
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+          LATEST_BASH=$(curl -fsSL https://ftp.gnu.org/gnu/bash/ | grep -oP 'bash-\K[0-9]+\.[0-9]+(?=\.tar\.gz)' | sort -V | tail -1)
+          echo "LATEST_BASH=$LATEST_BASH" >> "$GITHUB_ENV"
+
+      - name: Setup Zig Compiler
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+          cache: false
+
+      - name: Configure and compile inotify-tools
+        run: |
+          set -euo pipefail
+          echo "INOTIFY_ATTEMPTED=true" >> "$GITHUB_ENV"
+          source "$HOME/.cargo/env"
+          git clone --depth 1 https://github.com/inotify-tools/inotify-tools.git "$INOTIFYDIR"
+          cd "$INOTIFYDIR"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"
+          make TARGET=aarch64-unknown-linux-gnu ALL_STATIC=1
+
+          INOTIFY_OUT="$INOTIFYDIR/target/static/aarch64-unknown-linux-gnu/release"
+          aarch64-linux-gnu-strip --strip-all \
+            "$INOTIFY_OUT/inotifywait" \
+            "$INOTIFY_OUT/inotifywatch"
+          qemu-aarch64-static "$INOTIFY_OUT/inotifywait" -h > /dev/null || true
+
+          T=$SECONDS
+          echo "INOTIFY_BUILD_TIME=$((T/60))m $((T%60))s" >> "$GITHUB_ENV"
+          echo "INOTIFY_BIN_DIR=$INOTIFY_OUT" >> "$GITHUB_ENV"
+          echo "INOTIFYWAIT_OK=true" >> "$GITHUB_ENV"
+          echo "INOTIFYWATCH_OK=true" >> "$GITHUB_ENV"
+
+      - name: Configure and compile GNU Bash
+        run: |
+          set -euo pipefail
+          echo "BASH_ATTEMPTED=true" >> "$GITHUB_ENV"
+          SOURCE_FILE="bash-${{ env.LATEST_BASH }}.tar.gz"
+          for mirror in \
+            "https://ftp.gnu.org/gnu/bash/$SOURCE_FILE" \
+            "https://ftpmirror.gnu.org/bash/$SOURCE_FILE" \
+            "https://mirrors.kernel.org/gnu/bash/$SOURCE_FILE"; do
+            if wget --tries=3 --timeout=20 --waitretry=3 "$mirror" -O "$SOURCE_FILE"; then
+              break
+            fi
             rm -f "$SOURCE_FILE"
-          fi
-        done
+          done
+          [ -f "$SOURCE_FILE" ]
+          tar -xzf "$SOURCE_FILE"
+          mv "bash-${{ env.LATEST_BASH }}" "$WEAPONDIR"
 
-        if [ ! -f "$SOURCE_FILE" ]; then exit 1; fi
-        tar -xzf "$SOURCE_FILE"
-        mv "bash-${{ env.LATEST_VERSION }}" "weaponx"
+          cd "$WEAPONDIR"
+          export CC=aarch64-linux-gnu-gcc
+          export STRIP=aarch64-linux-gnu-strip
+          ./configure --host=aarch64-linux-gnu \
+            --enable-static-link --with-bash-malloc --enable-alias \
+            --enable-alt-array-implementation --enable-arith-for-command \
+            --enable-array-variables --enable-bang-history \
+            --enable-bash-source-fullpath-default --enable-brace-expansion \
+            --enable-casemod-attributes --enable-casemod-expansions \
+            --enable-command-timing --enable-cond-command \
+            --enable-cond-regexp --enable-coprocesses \
+            --enable-debugger --enable-direxpand-default \
+            --enable-directory-stack --enable-disabled-builtins \
+            --enable-dparen-arithmetic --enable-extended-glob \
+            --enable-extended-glob-default --enable-function-import \
+            --enable-glob-asciiranges-default --enable-help-builtin \
+            --enable-history --enable-job-control --enable-mem-scramble \
+            --enable-multibyte --enable-net-redirections \
+            --enable-process-substitution --enable-progcomp \
+            --enable-prompt-string-decoding --enable-readline \
+            --enable-restricted --enable-select \
+            --enable-single-help-strings --enable-translatable-strings \
+            --enable-usg-echo-default --enable-year2038 \
+            --disable-largefile --disable-nls --disable-rpath --without-curses
 
-    - name: Configure & Compile GNU Bash
-      run: |
-        exec > >(tee -a /tmp/toolkit_build.log) 2>&1
-        cd "$WEAPONDIR"
-        export CC=aarch64-linux-gnu-gcc
-        export STRIP=aarch64-linux-gnu-strip
+          make -j"$(nproc)" LDFLAGS="-static -s -Wl,--build-id=none" CFLAGS="-O2 -static -fPIE -fno-ident -fno-stack-protector -U_FORTIFY_SOURCE"
+          aarch64-linux-gnu-strip --strip-all --remove-section=.comment --remove-section=.note bash
+          mv bash weaponx
+          qemu-aarch64-static ./weaponx --version
 
-        ./configure --host=aarch64-linux-gnu \
-          --enable-static-link --with-bash-malloc --enable-alias \
-          --enable-alt-array-implementation --enable-arith-for-command \
-          --enable-array-variables --enable-bang-history \
-          --enable-bash-source-fullpath-default --enable-brace-expansion \
-          --enable-casemod-attributes --enable-casemod-expansions \
-          --enable-command-timing --enable-cond-command \
-          --enable-cond-regexp --enable-coprocesses \
-          --enable-debugger --enable-direxpand-default \
-          --enable-directory-stack --enable-disabled-builtins \
-          --enable-dparen-arithmetic --enable-extended-glob \
-          --enable-extended-glob-default --enable-function-import \
-          --enable-glob-asciiranges-default --enable-help-builtin \
-          --enable-history --enable-job-control --enable-mem-scramble \
-          --enable-multibyte --enable-net-redirections \
-          --enable-process-substitution --enable-progcomp \
-          --enable-prompt-string-decoding --enable-readline \
-          --enable-restricted --enable-select \
-          --enable-single-help-strings --enable-translatable-strings \
-          --enable-usg-echo-default --enable-year2038 \
-          --disable-largefile --disable-nls --disable-rpath --without-curses
+          T=$SECONDS
+          echo "BASH_BUILD_TIME=$((T/60))m $((T%60))s" >> "$GITHUB_ENV"
+          echo "WEAPONX_OK=true" >> "$GITHUB_ENV"
 
-        make -j$(nproc) LDFLAGS="-static -s -Wl,--build-id=none" CFLAGS="-O2 -static -fPIE -fno-ident -fno-stack-protector -U_FORTIFY_SOURCE"
-        aarch64-linux-gnu-strip --strip-all --remove-section=.comment --remove-section=.note bash
-        mv bash weaponx
-        qemu-aarch64-static ./weaponx --version
-        echo "WEAPONX_OK=true" >> $GITHUB_ENV
+      - name: Configure and compile jq
+        run: |
+          set -euo pipefail
+          echo "JQ_ATTEMPTED=true" >> "$GITHUB_ENV"
+          git clone --depth 1 https://github.com/jqlang/jq.git "$JQDIR"
+          cd "$JQDIR"
+          git submodule update --init --depth 1
+          autoreconf -i
+          export CC=aarch64-linux-gnu-gcc
+          ./configure --host=aarch64-linux-gnu --with-oniguruma=builtin --disable-shared --enable-static
+          make LDFLAGS="-all-static" -j"$(nproc)"
+          aarch64-linux-gnu-strip --strip-all jq
+          qemu-aarch64-static ./jq --version
 
-        T=$SECONDS; echo "BASH_BUILD_TIME=$((T/60))m $((T%60))s" >> $GITHUB_ENV
+          T=$SECONDS
+          echo "JQ_BUILD_TIME=$((T/60))m $((T%60))s" >> "$GITHUB_ENV"
+          echo "JQ_OK=true" >> "$GITHUB_ENV"
 
-    - name: Configure & Compile jq
-      run: |
-        echo "JQ_ATTEMPTED=true" >> $GITHUB_ENV
-        exec > >(tee -a /tmp/toolkit_build.log) 2>&1
-        git clone https://github.com/jqlang/jq.git "$JQDIR"
-        cd "$JQDIR"
-        git submodule update --init
-        autoreconf -i
-        export CC=aarch64-linux-gnu-gcc
-        ./configure --host=aarch64-linux-gnu --with-oniguruma=builtin --disable-shared --enable-static
-        make LDFLAGS="-all-static" -j$(nproc)
-        aarch64-linux-gnu-strip --strip-all jq
-        qemu-aarch64-static ./jq --version
-        echo "JQ_OK=true" >> $GITHUB_ENV
+      - name: Configure and compile zip
+        run: |
+          set -euo pipefail
+          echo "ZIP_ATTEMPTED=true" >> "$GITHUB_ENV"
+          wget -q https://downloads.sourceforge.net/infozip/zip30.tar.gz
+          tar -xzf zip30.tar.gz
+          cd "$ZIPDIR"
 
-        T=$SECONDS; echo "JQ_BUILD_TIME=$((T/60))m $((T%60))s" >> $GITHUB_ENV
+          sed -i '726,728d' zip.h
+          sed -i '1i#undef ZMEM' fileio.c
+          sed -i '1i#include <time.h>' timezone.c
+          sed -i '1i#undef NO_DIR' unix/unix.c
+          sed -i '1i#define HAVE_DIRENT_H' unix/unix.c
+          sed -i '1i#undef NO_MKTIME' util.c
+          sed -i 's/-DNO_MKTIME//g' unix/Makefile
+          sed -i 's/$(BIND) -o zip/$(BIND) -static -o zip/g' unix/Makefile
+          sed -i 's/CC=gcc/CC=aarch64-linux-gnu-gcc/g' unix/Makefile
+          sed -i 's/CPP="gcc -E"/CPP="aarch64-linux-gnu-gcc -E"/g' unix/Makefile
+          sed -i 's/AS="gcc -c"/AS="aarch64-linux-gnu-gcc -c"/g' unix/Makefile
 
-    - name: Configure & Compile zip
-      run: |
-        echo "ZIP_ATTEMPTED=true" >> $GITHUB_ENV
-        exec > >(tee -a /tmp/toolkit_build.log) 2>&1
-        wget https://downloads.sourceforge.net/infozip/zip30.tar.gz
-        tar -xzf zip30.tar.gz
-        cd "$ZIPDIR"
+          make -f unix/Makefile generic CC="aarch64-linux-gnu-gcc" CFLAGS="-O2 -static -D_FILE_OFFSET_BITS=64 -DUNIX" LDFLAGS="-static"
+          aarch64-linux-gnu-strip --strip-all zip
+          qemu-aarch64-static ./zip -h > /dev/null || true
 
-        sed -i '726,728d' zip.h
-        sed -i '1i#undef ZMEM' fileio.c
-        sed -i '1i#include <time.h>' timezone.c
-        sed -i '1i#undef NO_DIR' unix/unix.c
-        sed -i '1i#define HAVE_DIRENT_H' unix/unix.c
-        sed -i '1i#undef NO_MKTIME' util.c
+          T=$SECONDS
+          echo "ZIP_BUILD_TIME=$((T/60))m $((T%60))s" >> "$GITHUB_ENV"
+          echo "ZIP_OK=true" >> "$GITHUB_ENV"
 
-        sed -i 's/-DNO_MKTIME//g' unix/Makefile
-        sed -i 's/$(BIND) -o zip/$(BIND) -static -o zip/g' unix/Makefile
+      - name: Configure and compile ABX tools
+        working-directory: src
+        run: |
+          set -euo pipefail
+          echo "ABX_ATTEMPTED=true" >> "$GITHUB_ENV"
+          cat > aarch64-cross.txt << 'EOF'
+          [binaries]
+          c = 'aarch64-linux-gnu-gcc'
+          cpp = 'aarch64-linux-gnu-g++'
+          ar = 'aarch64-linux-gnu-gcc-ar'
+          strip = 'aarch64-linux-gnu-strip'
 
-        sed -i 's/CC=gcc/CC=aarch64-linux-gnu-gcc/g' unix/Makefile
-        sed -i 's/CPP="gcc -E"/CPP="aarch64-linux-gnu-gcc -E"/g' unix/Makefile
-        sed -i 's/AS="gcc -c"/AS="aarch64-linux-gnu-gcc -c"/g' unix/Makefile
+          [built-in options]
+          c_args = ['-O3', '-flto']
+          cpp_args = ['-O3', '-flto']
+          c_link_args = ['-static', '-flto', '-Wl,--gc-sections', '-Wl,--strip-all']
+          cpp_link_args = ['-static', '-flto', '-Wl,--gc-sections', '-Wl,--strip-all']
 
-        make -f unix/Makefile generic CC="aarch64-linux-gnu-gcc" CFLAGS="-O2 -static -D_FILE_OFFSET_BITS=64 -DUNIX" LDFLAGS="-static"
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
 
-        aarch64-linux-gnu-strip --strip-all zip
-        qemu-aarch64-static ./zip -h > /dev/null || true
-        echo "ZIP_OK=true" >> $GITHUB_ENV
+          meson setup build_abx --cross-file aarch64-cross.txt -Ddefault_library=static
+          meson compile -C build_abx
+          qemu-aarch64-static ./build_abx/abx -h > /dev/null || true
 
-        T=$SECONDS; echo "ZIP_BUILD_TIME=$((T/60))m $((T%60))s" >> $GITHUB_ENV
+          T=$SECONDS
+          echo "ABX_BUILD_TIME=$((T/60))m $((T%60))s" >> "$GITHUB_ENV"
+          echo "ABX_OK=true" >> "$GITHUB_ENV"
 
-    - name: Configure & Compile ABX Tools
-      working-directory: src
-      run: |
-        echo "ABX_ATTEMPTED=true" >> $GITHUB_ENV
-        exec > >(tee -a /tmp/toolkit_build.log) 2>&1
-        cat > aarch64-cross.txt << 'EOF'
-        [binaries]
-        c = 'aarch64-linux-gnu-gcc'
-        cpp = 'aarch64-linux-gnu-g++'
-        ar = 'aarch64-linux-gnu-gcc-ar'
-        strip = 'aarch64-linux-gnu-strip'
+      - name: Verify binaries and stage assets
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp -f "$WEAPONDIR/weaponx" "$GITHUB_WORKSPACE/out/weaponx"
+          cp -f "$INOTIFY_BIN_DIR/inotifywait" "$GITHUB_WORKSPACE/out/inotifywait"
+          cp -f "$INOTIFY_BIN_DIR/inotifywatch" "$GITHUB_WORKSPACE/out/inotifywatch"
+          cp -f "$JQDIR/jq" "$GITHUB_WORKSPACE/out/jq"
+          cp -f "$ZIPDIR/zip" "$GITHUB_WORKSPACE/out/zip"
+          cp -f "src/build_abx/abx" "$GITHUB_WORKSPACE/out/abx"
 
-        [built-in options]
-        c_args = ['-O3', '-flto']
-        cpp_args = ['-O3', '-flto']
-        c_link_args = ['-static', '-flto', '-Wl,--gc-sections', '-Wl,--strip-all']
-        cpp_link_args = ['-static', '-flto', '-Wl,--gc-sections', '-Wl,--strip-all']
+          human_size() {
+            local bytes=$1
+            if [ "$bytes" -ge 1048576 ]; then
+              awk "BEGIN {printf \"%.2f MB\", $bytes/1048576}"
+            elif [ "$bytes" -ge 1024 ]; then
+              awk "BEGIN {printf \"%.1f KB\", $bytes/1024}"
+            else
+              echo "${bytes} B"
+            fi
+          }
 
-        [host_machine]
-        system = 'linux'
-        cpu_family = 'aarch64'
-        cpu = 'aarch64'
-        endian = 'little'
-        EOF
-
-        meson setup build_abx --cross-file aarch64-cross.txt -Ddefault_library=static
-        meson compile -C build_abx
-
-        qemu-aarch64-static ./build_abx/abx -h > /dev/null || true
-        echo "ABX_OK=true" >> $GITHUB_ENV
-
-        T=$SECONDS; echo "ABX_BUILD_TIME=$((T/60))m $((T%60))s" >> $GITHUB_ENV
-
-    - name: Verify Binaries & Capture Usage
-      run: |
-        exec > >(tee -a /tmp/toolkit_build.log) 2>&1
-        human_size() {
-          local bytes=$1
-          if [ "$bytes" -ge 1048576 ]; then
-            awk "BEGIN {printf \"%.2f MB\", $bytes/1048576}"
-          elif [ "$bytes" -ge 1024 ]; then
-            awk "BEGIN {printf \"%.1f KB\", $bytes/1024}"
+          echo "BASH_SIZE=$(human_size "$(stat -c%s out/weaponx)")" >> "$GITHUB_ENV"
+          echo "WEAPONX_VER=$(qemu-aarch64-static out/weaponx --version 2>&1 | grep 'version' | head -1 | cut -d' ' -f4 | cut -d'(' -f1)" >> "$GITHUB_ENV"
+          qemu-aarch64-static out/weaponx --help > bash_help.txt 2>&1 || true
+          if [ "$(qemu-aarch64-static out/weaponx -c 'echo $((2+3))')" = "5" ] \
+             && echo ok > canary \
+             && qemu-aarch64-static out/weaponx -c 'rm canary' \
+             && [ ! -f canary ]; then
+            echo "BASH_VERIFY=true" >> "$GITHUB_ENV"
           else
-            echo "${bytes} B"
+            echo "BASH_VERIFY=false" >> "$GITHUB_ENV"
           fi
-        }
 
-        echo "--- Verifying GNU Bash ---"
-        BASH_BYTES=$(stat -c%s ${{ env.WEAPONDIR }}/weaponx)
-        echo "BASH_SIZE=$(human_size $BASH_BYTES)" >> $GITHUB_ENV
-        WEAPONX_VER=$(qemu-aarch64-static ${{ env.WEAPONDIR }}/weaponx --version 2>&1 | grep "version" | head -1 | cut -d' ' -f4 | cut -d'(' -f1)
-        echo "WEAPONX_VER=$WEAPONX_VER" >> $GITHUB_ENV
-        qemu-aarch64-static ${{ env.WEAPONDIR }}/weaponx --help > bash_help.txt 2>&1 || true
+          echo "INOTIFY_WAIT_SIZE=$(human_size "$(stat -c%s out/inotifywait)")" >> "$GITHUB_ENV"
+          echo "INOTIFY_WATCH_SIZE=$(human_size "$(stat -c%s out/inotifywatch)")" >> "$GITHUB_ENV"
+          echo "INOTIFY_VER=$(qemu-aarch64-static out/inotifywait -h 2>&1 | head -1 | cut -d' ' -f2)" >> "$GITHUB_ENV"
+          qemu-aarch64-static out/inotifywait --help > inotifywait_help.txt 2>&1 || true
+          qemu-aarch64-static out/inotifywatch --help > inotifywatch_help.txt 2>&1 || true
 
-        if [ "$(qemu-aarch64-static ${{ env.WEAPONDIR }}/weaponx -c 'echo $((2+3))')" = "5" ] \
-           && echo ok > canary \
-           && qemu-aarch64-static ${{ env.WEAPONDIR }}/weaponx -c 'rm canary' \
-           && [ ! -f canary ]; then
-          echo "BASH_VERIFY=true" >> $GITHUB_ENV
-        else
-          echo "BASH_VERIFY=false" >> $GITHUB_ENV
-        fi
+          if mkdir -p ino_test \
+             && (qemu-aarch64-static out/inotifywait -m -q ino_test > ino_event.txt & \
+                 INO_PID=$!; sleep 2; touch ino_test/canary; sleep 2; kill "$INO_PID" 2>/dev/null || true) \
+             && grep -q canary ino_event.txt; then
+            echo "INOTIFY_WAIT_VERIFY=true" >> "$GITHUB_ENV"
+          else
+            echo "INOTIFY_WAIT_VERIFY=false" >> "$GITHUB_ENV"
+          fi
+          rm -rf ino_test ino_event.txt
 
-        echo "--- Verifying inotifywait ---"
-        IW_BYTES=$(stat -c%s ${{ env.INOTIFY_BIN_DIR }}/inotifywait)
-        echo "INOTIFY_WAIT_SIZE=$(human_size $IW_BYTES)" >> $GITHUB_ENV
-        INOTIFY_VER=$(qemu-aarch64-static ${{ env.INOTIFY_BIN_DIR }}/inotifywait -h 2>&1 | head -1 | cut -d' ' -f2)
-        echo "INOTIFY_VER=$INOTIFY_VER" >> $GITHUB_ENV
-        qemu-aarch64-static ${{ env.INOTIFY_BIN_DIR }}/inotifywait --help > inotifywait_help.txt 2>&1 || true
+          if mkdir -p inow_test \
+             && (qemu-aarch64-static out/inotifywatch -t 3 inow_test > inow_event.txt 2>&1 & \
+                 INOW_PID=$!; sleep 1; touch inow_test/canary; wait "$INOW_PID" || true) \
+             && grep -Eqi 'total|filename|create' inow_event.txt; then
+            echo "INOTIFY_WATCH_VERIFY=true" >> "$GITHUB_ENV"
+          else
+            echo "INOTIFY_WATCH_VERIFY=false" >> "$GITHUB_ENV"
+          fi
+          rm -rf inow_test inow_event.txt
 
-        echo "--- Verifying inotifywatch ---"
-        IWATCH_BYTES=$(stat -c%s ${{ env.INOTIFY_BIN_DIR }}/inotifywatch)
-        echo "INOTIFY_WATCH_SIZE=$(human_size $IWATCH_BYTES)" >> $GITHUB_ENV
-        qemu-aarch64-static ${{ env.INOTIFY_BIN_DIR }}/inotifywatch --help > inotifywatch_help.txt 2>&1 || true
+          echo "JQ_SIZE=$(human_size "$(stat -c%s out/jq)")" >> "$GITHUB_ENV"
+          echo "JQ_VER=$(qemu-aarch64-static out/jq -V 2>&1 | cut -d'-' -f2)" >> "$GITHUB_ENV"
+          qemu-aarch64-static out/jq --help > jq_help.txt 2>&1 || true
+          if [ "$(qemu-aarch64-static out/jq -r .version <<< '{"version":"1.2.3"}')" = "1.2.3" ]; then
+            echo "JQ_VERIFY=true" >> "$GITHUB_ENV"
+          else
+            echo "JQ_VERIFY=false" >> "$GITHUB_ENV"
+          fi
 
-        if mkdir -p ino_test \
-           && (qemu-aarch64-static ${{ env.INOTIFY_BIN_DIR }}/inotifywait -m -q ino_test > ino_event.txt & \
-               INO_PID=$!; \
-               sleep 2; touch ino_test/canary; sleep 2; kill $INO_PID) \
-           && grep -q canary ino_event.txt; then
-          echo "INOTIFY_VERIFY=true" >> $GITHUB_ENV
-        else
-          echo "INOTIFY_VERIFY=false" >> $GITHUB_ENV
-        fi
-        rm -rf ino_test ino_event.txt
+          echo "ZIP_SIZE=$(human_size "$(stat -c%s out/zip)")" >> "$GITHUB_ENV"
+          echo "ZIP_VER=$(qemu-aarch64-static out/zip -v 2>&1 | grep 'This is Zip' | cut -d' ' -f4)" >> "$GITHUB_ENV"
+          qemu-aarch64-static out/zip -h > zip_help.txt 2>&1 || true
+          if echo hello > zipcanary.txt \
+             && qemu-aarch64-static out/zip -q zipcanary.zip zipcanary.txt \
+             && python3 -c "import zipfile,sys; sys.exit(0 if zipfile.ZipFile('zipcanary.zip').read('zipcanary.txt')==b'hello\n' else 1)"; then
+            echo "ZIP_VERIFY=true" >> "$GITHUB_ENV"
+          else
+            echo "ZIP_VERIFY=false" >> "$GITHUB_ENV"
+          fi
+          rm -f zipcanary.txt zipcanary.zip
 
-        echo "--- Verifying jq ---"
-        JQ_BYTES=$(stat -c%s ${{ env.JQDIR }}/jq)
-        echo "JQ_SIZE=$(human_size $JQ_BYTES)" >> $GITHUB_ENV
-        JQ_VER=$(qemu-aarch64-static ${{ env.JQDIR }}/jq -V 2>&1 | cut -d'-' -f2)
-        echo "JQ_VER=$JQ_VER" >> $GITHUB_ENV
-        qemu-aarch64-static ${{ env.JQDIR }}/jq --help > jq_help.txt 2>&1 || true
+          echo "ABX_SIZE=$(human_size "$(stat -c%s out/abx)")" >> "$GITHUB_ENV"
+          echo "ABX_VER=$(qemu-aarch64-static out/abx --version 2>&1 | awk '{print $2}')" >> "$GITHUB_ENV"
+          qemu-aarch64-static out/abx --help > abx_help.txt 2>&1 || true
+          if printf '%s' '<?xml version="1.0" encoding="UTF-8"?><settings version="3"><setting id="1" name="brightness" value="128" enabled="true"/></settings>' > rt.xml \
+             && qemu-aarch64-static out/abx rt.xml rt.abx \
+             && qemu-aarch64-static out/abx rt.abx rt_out.xml \
+             && python3 -c "
+          import xml.etree.ElementTree as ET
+          a = ET.parse('rt.xml').getroot()
+          b = ET.parse('rt_out.xml').getroot()
+          def canon(e):
+              return (e.tag, sorted(e.attrib.items()), (e.text or '').strip(), [canon(c) for c in e])
+          assert canon(a) == canon(b)
+          "; then
+            echo "ABX_VERIFY=true" >> "$GITHUB_ENV"
+          else
+            echo "ABX_VERIFY=false" >> "$GITHUB_ENV"
+          fi
+          rm -f rt.xml rt.abx rt_out.xml
 
-        if [ "$(qemu-aarch64-static ${{ env.JQDIR }}/jq -r .version <<< '{"version":"1.2.3"}')" = "1.2.3" ]; then
-          echo "JQ_VERIFY=true" >> $GITHUB_ENV
-        else
-          echo "JQ_VERIFY=false" >> $GITHUB_ENV
-        fi
+      - name: Cache Android NDK r30
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/android-ndk-r30
+          key: android-ndk-r30-5107f898313790e449e87eee2183d9a20602dee9
 
-        echo "--- Verifying zip ---"
-        ZIP_BYTES=$(stat -c%s ${{ env.ZIPDIR }}/zip)
-        echo "ZIP_SIZE=$(human_size $ZIP_BYTES)" >> $GITHUB_ENV
-        ZIP_VER=$(qemu-aarch64-static ${{ env.ZIPDIR }}/zip -v 2>&1 | grep "This is Zip" | cut -d' ' -f4)
-        echo "ZIP_VER=$ZIP_VER" >> $GITHUB_ENV
-        qemu-aarch64-static ${{ env.ZIPDIR }}/zip -h > zip_help.txt 2>&1 || true
+      - name: Setup Android NDK r30
+        id: ndk-setup
+        run: |
+          set -euo pipefail
+          NDK_DIR="${{ runner.temp }}/android-ndk-r30"
+          if [ ! -x "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" ]; then
+            NDK_ZIP="${{ runner.temp }}/android-ndk-r30-linux.zip"
+            NDK_URL="$(jq -r '.android.ndk_url' src/formatters/manifest.json)"
+            NDK_SHA1="$(jq -r '.android.ndk_sha1' src/formatters/manifest.json)"
+            curl -fsSL --retry 3 --retry-delay 5 "$NDK_URL" -o "$NDK_ZIP"
+            echo "$NDK_SHA1  $NDK_ZIP" | sha1sum -c -
+            rm -rf "$NDK_DIR"
+            unzip -q "$NDK_ZIP" -d "${{ runner.temp }}"
+            rm -f "$NDK_ZIP"
+          fi
+          cat "$NDK_DIR/source.properties"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
 
-        if echo hello > zipcanary.txt \
-           && qemu-aarch64-static ${{ env.ZIPDIR }}/zip -q zipcanary.zip zipcanary.txt \
-           && python3 -c "import zipfile,sys; sys.exit(0 if zipfile.ZipFile('zipcanary.zip').read('zipcanary.txt')==b'hello\n' else 1)"; then
-          echo "ZIP_VERIFY=true" >> $GITHUB_ENV
-        else
-          echo "ZIP_VERIFY=false" >> $GITHUB_ENV
-        fi
-        rm -f zipcanary.txt zipcanary.zip
+      - name: Build Android ARM64 formatters
+        run: |
+          set -euo pipefail
+          bash src/scripts/build-formatters.sh \
+            --ndk "$ANDROID_NDK_HOME" \
+            --work-dir "${{ runner.temp }}/android-formatters" \
+            --out-dir "$GITHUB_WORKSPACE/out" \
+            --notices-file "$GITHUB_WORKSPACE/out/THIRD_PARTY_NOTICES.txt" \
+            --env-file "$GITHUB_ENV"
 
-        echo "--- Verifying abx ---"
-        ABX_BYTES=$(stat -c%s src/build_abx/abx)
-        echo "ABX_SIZE=$(human_size $ABX_BYTES)" >> $GITHUB_ENV
-        ABX_VER=$(qemu-aarch64-static src/build_abx/abx --version 2>&1 | awk '{print $2}')
-        echo "ABX_VER=$ABX_VER" >> $GITHUB_ENV
-        qemu-aarch64-static src/build_abx/abx --help > abx_help.txt 2>&1 || true
+      - name: Verify Android ARM64 formatters
+        if: ${{ !cancelled() && steps.ndk-setup.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          bash src/scripts/verify-formatters.sh \
+            --out-dir "$GITHUB_WORKSPACE/out" \
+            --help-dir "$GITHUB_WORKSPACE/formatter-help" \
+            --ndk "$ANDROID_NDK_HOME" \
+            --env-file "$GITHUB_ENV"
 
-        if printf '%s' '<?xml version="1.0" encoding="UTF-8"?><settings version="3"><setting id="1" name="brightness" value="128" enabled="true"/></settings>' > rt.xml \
-           && qemu-aarch64-static src/build_abx/abx rt.xml rt.abx \
-           && qemu-aarch64-static src/build_abx/abx rt.abx rt_out.xml \
-           && python3 -c "
-        import xml.etree.ElementTree as ET
-        a = ET.parse('rt.xml').getroot()
-        b = ET.parse('rt_out.xml').getroot()
-        def canon(e):
-            return (e.tag, sorted(e.attrib.items()), (e.text or '').strip(), [canon(c) for c in e])
-        assert canon(a) == canon(b), 'round-trip mismatch'
-        print('abx round-trip: semantically identical')
-        "; then
-          echo "ABX_VERIFY=true" >> $GITHUB_ENV
-        else
-          echo "ABX_VERIFY=false" >> $GITHUB_ENV
-        fi
-        rm -f rt.xml rt.abx rt_out.xml
+      - name: Generate release notes
+        if: success()
+        run: |
+          set -euo pipefail
+          cat > release_notes.md <<EOF
+          # Android ARM64 Static Toolkit
 
-    - name: Generate Release Notes
-      if: success()
-      run: |
-        cat <<EOF > release_notes.md
-        # Ultimate Android ARM64 Static Toolkit
+          **Trigger:** ${{ env.TRIGGER_TYPE }}
+          **Date:** ${{ env.BUILD_DATE }} (${{ env.BUILD_TIME }})
 
-        **Trigger Type:** ${{ env.TRIGGER_TYPE }}
+          ## GNU/Linux ARM64 Toolkit Binaries
 
-        ### 📦 Build Information
-        - Target: Android ARM64 (\`aarch64\`)
-        - Type: 100% Static Binaries
+          | Binary | Version | Size |
+          | :--- | :--- | :--- |
+          | **GNU Bash** | v${{ env.WEAPONX_VER }} | ${{ env.BASH_SIZE }} |
+          | **inotifywait** | v${{ env.INOTIFY_VER }} | ${{ env.INOTIFY_WAIT_SIZE }} |
+          | **inotifywatch** | v${{ env.INOTIFY_VER }} | ${{ env.INOTIFY_WATCH_SIZE }} |
+          | **jq** | v${{ env.JQ_VER }} | ${{ env.JQ_SIZE }} |
+          | **zip** | v${{ env.ZIP_VER }} | ${{ env.ZIP_SIZE }} |
+          | **abx** | v${{ env.ABX_VER }} | ${{ env.ABX_SIZE }} |
 
-        | Binary | Version | Size |
-        | :--- | :--- | :--- |
-        | **GNU Bash** | v${{ env.WEAPONX_VER }} | ${{ env.BASH_SIZE }} |
-        | **inotifywait** | v${{ env.INOTIFY_VER }} | ${{ env.INOTIFY_WAIT_SIZE }} |
-        | **inotifywatch** | v${{ env.INOTIFY_VER }} | ${{ env.INOTIFY_WATCH_SIZE }} |
-        | **jq** | v${{ env.JQ_VER }} | ${{ env.JQ_SIZE }} |
-        | **zip** | v${{ env.ZIP_VER }} | ${{ env.ZIP_SIZE }} |
-        | **abx** | v${{ env.ABX_VER }} | ${{ env.ABX_SIZE }} |
+          ## Android ARM64 Filesystem Formatters
 
-        ---
+          Built with Android NDK ${{ env.ANDROID_FORMATTERS_NDK || 'r30' }} targeting \`${{ env.ANDROID_FORMATTERS_TARGET || 'aarch64-linux-android' }}\` (API ${{ env.ANDROID_FORMATTERS_API || '28' }}, ABI \`${{ env.ANDROID_FORMATTERS_ABI || 'arm64-v8a' }}\`).
 
-        ## 📖 Binary Usage Reference
-        EOF
+          | Binary | Filesystems | Upstream | Version | License | Size | Linking | Build | Verify |
+          | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+          | **mkfs.fat** | FAT12/16/32 | dosfstools | v${{ env.MKFS_FAT_VER }} | GPL-3.0-or-later | ${{ env.MKFS_FAT_SIZE || 'n/a' }} | ${{ env.MKFS_FAT_LINKING || 'n/a' }} | ${{ env.MKFS_FAT_OK || 'false' }} | ${{ env.MKFS_FAT_VERIFY || 'false' }} |
+          | **mkfs.exfat** | exFAT | exfatprogs | v${{ env.MKFS_EXFAT_VER }} | GPL-2.0-or-later | ${{ env.MKFS_EXFAT_SIZE || 'n/a' }} | ${{ env.MKFS_EXFAT_LINKING || 'n/a' }} | ${{ env.MKFS_EXFAT_OK || 'false' }} | ${{ env.MKFS_EXFAT_VERIFY || 'false' }} |
+          | **mkfs.ntfs** | NTFS | ntfs-3g/ntfsprogs | v${{ env.MKFS_NTFS_VER }} | GPL-2.0-or-later | ${{ env.MKFS_NTFS_SIZE || 'n/a' }} | ${{ env.MKFS_NTFS_LINKING || 'n/a' }} | ${{ env.MKFS_NTFS_OK || 'false' }} | ${{ env.MKFS_NTFS_VERIFY || 'false' }} |
+          | **mke2fs** | ext2/3/4 | e2fsprogs | v${{ env.MKE2FS_VER }} | GPL-2.0-only | ${{ env.MKE2FS_SIZE || 'n/a' }} | ${{ env.MKE2FS_LINKING || 'n/a' }} | ${{ env.MKE2FS_OK || 'false' }} | ${{ env.MKE2FS_VERIFY || 'false' }} |
 
-        echo -e "\\n<details>\\n<summary><b>GNU Bash</b></summary>\\n\\n\\`\\`\\`text" >> release_notes.md
-        cat bash_help.txt >> release_notes.md
-        echo -e "\\n\\`\\`\\`\\n</details>" >> release_notes.md
+          > Note: Verbatim upstream license texts collected from the extracted source trees are attached as \`THIRD_PARTY_NOTICES.txt\`. Functional verification runs against disposable 64 MiB sparse disk-image files under \`qemu-aarch64-static\` on Linux x86_64. That verifies self-contained AArch64 execution and generated filesystem integrity only; it does not prove Android 12+ runtime compatibility or replace testing on a real Android ARM64 device. These binaries are formatters only and do not modify partition tables or grant raw block-device access.
 
-        echo -e "\\n<details>\\n<summary><b>inotifywait</b></summary>\\n\\n\\`\\`\\`text" >> release_notes.md
-        cat inotifywait_help.txt >> release_notes.md
-        echo -e "\\n\\`\\`\\`\\n</details>" >> release_notes.md
+          ---
 
-        echo -e "\\n<details>\\n<summary><b>inotifywatch</b></summary>\\n\\n\\`\\`\\`text" >> release_notes.md
-        cat inotifywatch_help.txt >> release_notes.md
-        echo -e "\\n\\`\\`\\`\\n</details>" >> release_notes.md
+          ## Binary Usage Reference
+          EOF
 
-        echo -e "\\n<details>\\n<summary><b>jq</b></summary>\\n\\n\\`\\`\\`text" >> release_notes.md
-        cat jq_help.txt >> release_notes.md
-        echo -e "\\n\\`\\`\\`\\n</details>" >> release_notes.md
+          append_help() {
+            local title="$1" file="$2"
+            [ -f "$file" ] || return 0
+            {
+              printf '\n<details>\n<summary><b>%s</b></summary>\n\n```text\n' "$title"
+              cat "$file"
+              printf '\n```\n</details>\n'
+            } >> release_notes.md
+          }
 
-        echo -e "\\n<details>\\n<summary><b>zip</b></summary>\\n\\n\\`\\`\\`text" >> release_notes.md
-        cat zip_help.txt >> release_notes.md
-        echo -e "\\n\\`\\`\\`\\n</details>" >> release_notes.md
+          append_help "GNU Bash" bash_help.txt
+          append_help "inotifywait" inotifywait_help.txt
+          append_help "inotifywatch" inotifywatch_help.txt
+          append_help "jq" jq_help.txt
+          append_help "zip" zip_help.txt
+          append_help "abx (unified ABX <-> XML converter)" abx_help.txt
+          append_help "mkfs.fat (Android ARM64 - FAT12/16/32)" "$GITHUB_WORKSPACE/formatter-help/mkfs_fat_help.txt"
+          append_help "mkfs.exfat (Android ARM64 - exFAT)" "$GITHUB_WORKSPACE/formatter-help/mkfs_exfat_help.txt"
+          append_help "mkfs.ntfs (Android ARM64 - NTFS)" "$GITHUB_WORKSPACE/formatter-help/mkfs_ntfs_help.txt"
+          append_help "mke2fs (Android ARM64 - ext2/3/4)" "$GITHUB_WORKSPACE/formatter-help/mke2fs_help.txt"
 
-        echo -e "\\n<details>\\n<summary><b>abx (unified ABX <-> XML converter)</b></summary>\\n\\n\\`\\`\\`text" >> release_notes.md
-        cat abx_help.txt >> release_notes.md
-        echo -e "\\n\\`\\`\\`\\n</details>" >> release_notes.md
+      - name: Create GitLab release
+        if: success() && env.TARGET_COMMIT == ''
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_HOST: gitlab.com
+          REPO: "RipperHybrid/ToolKit"
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v1.58.0/downloads/glab_1.58.0_linux_amd64.tar.gz" \
+            | tar -xz -C /tmp
+          sudo mv /tmp/bin/glab /usr/local/bin/glab
 
-        cat <<EOF >> release_notes.md
+          TAG="${RELEASE_TAG}"
+          if glab release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            glab release delete "$TAG" --repo "$REPO" --yes || true
+          fi
 
-        **Note:**
-        > These are fully static binaries ready to be dropped into \`/data/adb/modules/\` or \`/system/bin/\` on any ARM64 Android device.
-        EOF
+          ASSETS_JSON=$(jq -nc --arg tag "$TAG" '[
+            "weaponx","inotifywait","inotifywatch","jq","zip","abx",
+            "mkfs.fat","mkfs.exfat","mkfs.ntfs","mke2fs","THIRD_PARTY_NOTICES.txt"
+          ] | map({
+            name: .,
+            url: ("https://gitlab.com/RipperHybrid/ToolKit/-/releases/" + $tag + "/downloads/" + .),
+            direct_asset_path: ("/" + . + "/1"),
+            link_type: "package"
+          })')
 
-    - name: Create Unified Release
-      if: success()
-      uses: softprops/action-gh-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GHTOKEN }}
-      with:
-        repository: ${{ env.SOURCE_REPO }}
-        files: |
-          ${{ env.WEAPONDIR }}/weaponx
-          ${{ env.INOTIFY_BIN_DIR }}/inotifywait
-          ${{ env.INOTIFY_BIN_DIR }}/inotifywatch
-          ${{ env.JQDIR }}/jq
-          ${{ env.ZIPDIR }}/zip
-          src/build_abx/abx
-        tag_name: toolkit-${{ env.BUILD_TAG }}
-        name: Android ARM64 Static Toolkit - ${{ env.BUILD_DATE }}
-        body_path: release_notes.md
-        draft: false
-        prerelease: false
+          glab release create "$TAG" \
+            --repo "$REPO" \
+            --name "Android ARM64 Static Toolkit - ${BUILD_DATE}" \
+            --notes-file release_notes.md \
+            --assets-links="$ASSETS_JSON"
 
-    - name: Create GitLab Release
-      if: success()
-      env:
-        GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
-        GITLAB_HOST: gitlab.com
-        REPO: "RipperHybrid/ToolKit"
-      run: |
-        curl -sSL "https://gitlab.com/gitlab-org/cli/-/releases/v1.58.0/downloads/glab_1.58.0_linux_amd64.tar.gz" \
-          | tar -xz -C /tmp
-        sudo mv /tmp/bin/glab /usr/local/bin/glab
+          echo "GITLAB_RELEASE_URL=https://gitlab.com/RipperHybrid/ToolKit/-/releases/${TAG}" >> "$GITHUB_ENV"
 
-        TAG="toolkit-${BUILD_TAG}"
+      - name: Write metadata and release bundle
+        id: metadata
+        if: always()
+        working-directory: src
+        env:
+          SOURCE_REPO: ${{ env.SOURCE_REPO }}
+          TARGET_BRANCH: ${{ env.TARGET_BRANCH }}
+          TARGET_COMMIT: ${{ env.TARGET_COMMIT }}
+        run: |
+          set -euo pipefail
+          state_line() {
+            local name="$1" ok="$2" attempted="$3" verify="${4:-}" ver="${5:-}" size="${6:-}" t="${7:-n/a}" linking="${8:-}"
+            local suffix=""
+            if [ -n "$linking" ]; then
+              suffix=" [$linking]"
+            fi
+            if [ "$ok" = "true" ] && [ "$verify" = "false" ]; then
+              printf -- '- `%s` %s (%s)%s - Verify fail (%s)\n' "$name" "${ver:+v$ver}" "${size:-n/a}" "$suffix" "$t"
+            elif [ "$ok" = "true" ] && [ "$verify" = "unverified-dynamic" ]; then
+              printf -- '- `%s` %s (%s)%s - ELF OK, Android runtime test needed (%s)\n' "$name" "${ver:+v$ver}" "${size:-n/a}" "$suffix" "$t"
+            elif [ "$ok" = "true" ]; then
+              printf -- '- `%s` %s (%s)%s - Pass (%s)\n' "$name" "${ver:+v$ver}" "${size:-n/a}" "$suffix" "$t"
+            elif [ "$attempted" = "true" ]; then
+              printf -- '- `%s` - Build fail (%s)\n' "$name" "$t"
+            else
+              printf -- '- `%s` - Skipped\n' "$name"
+            fi
+          }
 
-        if glab release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
-          echo "Existing GitLab release for $TAG found, deleting so it can be recreated"
-          glab release delete "$TAG" --repo "$REPO" --yes || true
-        fi
-
-        glab release create "$TAG" \
-          --repo "$REPO" \
-          --name "Android ARM64 Static Toolkit - ${BUILD_DATE}" \
-          --notes-file release_notes.md \
-          --assets-links='[
-            {"name":"weaponx","url":"https://gitlab.com/RipperHybrid/ToolKit/-/releases/toolkit-${BUILD_TAG}/downloads/weaponx","direct_asset_path":"/weaponx/1","link_type":"package"},
-            {"name":"inotifywait","url":"https://gitlab.com/RipperHybrid/ToolKit/-/releases/toolkit-${BUILD_TAG}/downloads/inotifywait","direct_asset_path":"/inotifywait/1","link_type":"package"},
-            {"name":"inotifywatch","url":"https://gitlab.com/RipperHybrid/ToolKit/-/releases/toolkit-${BUILD_TAG}/downloads/inotifywatch","direct_asset_path":"/inotifywatch/1","link_type":"package"},
-            {"name":"jq","url":"https://gitlab.com/RipperHybrid/ToolKit/-/releases/toolkit-${BUILD_TAG}/downloads/jq","direct_asset_path":"/jq/1","link_type":"package"},
-            {"name":"zip","url":"https://gitlab.com/RipperHybrid/ToolKit/-/releases/toolkit-${BUILD_TAG}/downloads/zip","direct_asset_path":"/zip/1","link_type":"package"},
-            {"name":"abx","url":"https://gitlab.com/RipperHybrid/ToolKit/-/releases/toolkit-${BUILD_TAG}/downloads/abx","direct_asset_path":"/abx/1","link_type":"package"}
-          ]'
-
-    - name: Notify Telegram
-      if: always()
-      env:
-        BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-        CHAT_ID: ${{ secrets.TEST_BUILDS }}
-      run: |
-        if [ -f /tmp/build_start_ts ]; then
-          BUILD_SECONDS=$(( $(date +%s) - $(cat /tmp/build_start_ts) ))
-          DURATION="$(( BUILD_SECONDS / 60 ))m $(( BUILD_SECONDS % 60 ))s"
-        else
-          DURATION="n/a (failed before timer started)"
-        fi
-
-        if [ ! -f /tmp/toolkit_build.log ]; then
           {
-            echo "=== Fallback log generated by Notify Telegram step ==="
-            echo "The build failed before /tmp/toolkit_build.log was created."
-            echo "This usually means one of these steps failed early:"
-            echo "  - Checkout runner"
-            echo "  - Checkout source"
-            echo "  - Preflight GitLab Check"
-            echo "  - Sync to GitLab"
-            echo "  - Set environment variables & get versions"
+            echo "## Binaries"
+            state_line "weaponx" "${WEAPONX_OK:-}" "${BASH_ATTEMPTED:-}" "${BASH_VERIFY:-}" "${WEAPONX_VER:-}" "${BASH_SIZE:-}" "${BASH_BUILD_TIME:-n/a}"
+            state_line "inotifywait" "${INOTIFYWAIT_OK:-}" "${INOTIFY_ATTEMPTED:-}" "${INOTIFY_WAIT_VERIFY:-}" "${INOTIFY_VER:-}" "${INOTIFY_WAIT_SIZE:-}" "${INOTIFY_BUILD_TIME:-n/a}"
+            state_line "inotifywatch" "${INOTIFYWATCH_OK:-}" "${INOTIFY_ATTEMPTED:-}" "${INOTIFY_WATCH_VERIFY:-}" "${INOTIFY_VER:-}" "${INOTIFY_WATCH_SIZE:-}" "${INOTIFY_BUILD_TIME:-n/a}"
+            state_line "jq" "${JQ_OK:-}" "${JQ_ATTEMPTED:-}" "${JQ_VERIFY:-}" "${JQ_VER:-}" "${JQ_SIZE:-}" "${JQ_BUILD_TIME:-n/a}"
+            state_line "zip" "${ZIP_OK:-}" "${ZIP_ATTEMPTED:-}" "${ZIP_VERIFY:-}" "${ZIP_VER:-}" "${ZIP_SIZE:-}" "${ZIP_BUILD_TIME:-n/a}"
+            state_line "abx" "${ABX_OK:-}" "${ABX_ATTEMPTED:-}" "${ABX_VERIFY:-}" "${ABX_VER:-}" "${ABX_SIZE:-}" "${ABX_BUILD_TIME:-n/a}"
             echo ""
-            echo "Job status: ${{ job.status }}"
-            echo "Trigger:    ${{ github.event_name }}"
-            echo "Repo:       ${{ github.repository }}"
-            echo "Ref:        ${{ github.ref_name }}"
-            echo "SHA:        ${{ github.sha }}"
-            echo "Run ID:     ${{ github.run_id }}"
-            echo "Run URL:    ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          } > /tmp/toolkit_build.log
-        fi
+            echo "## Android Formatters"
+            state_line "mkfs.fat" "${MKFS_FAT_OK:-}" "${MKFS_FAT_ATTEMPTED:-}" "${MKFS_FAT_VERIFY:-}" "${MKFS_FAT_VER:-}" "${MKFS_FAT_SIZE:-}" "${MKFS_FAT_BUILD_TIME:-n/a}" "${MKFS_FAT_LINKING:-}"
+            state_line "mkfs.exfat" "${MKFS_EXFAT_OK:-}" "${MKFS_EXFAT_ATTEMPTED:-}" "${MKFS_EXFAT_VERIFY:-}" "${MKFS_EXFAT_VER:-}" "${MKFS_EXFAT_SIZE:-}" "${MKFS_EXFAT_BUILD_TIME:-n/a}" "${MKFS_EXFAT_LINKING:-}"
+            state_line "mkfs.ntfs" "${MKFS_NTFS_OK:-}" "${MKFS_NTFS_ATTEMPTED:-}" "${MKFS_NTFS_VERIFY:-}" "${MKFS_NTFS_VER:-}" "${MKFS_NTFS_SIZE:-}" "${MKFS_NTFS_BUILD_TIME:-n/a}" "${MKFS_NTFS_LINKING:-}"
+            state_line "mke2fs" "${MKE2FS_OK:-}" "${MKE2FS_ATTEMPTED:-}" "${MKE2FS_VERIFY:-}" "${MKE2FS_VER:-}" "${MKE2FS_SIZE:-}" "${MKE2FS_BUILD_TIME:-n/a}" "${MKE2FS_LINKING:-}"
+          } > "$GITHUB_WORKSPACE/tg_notes.md"
 
-        RELEASE_URL="${{ github.server_url }}/${{ env.SOURCE_REPO }}/releases/tag/toolkit-${BUILD_TAG}"
-        REPO_URL="${{ github.server_url }}/${{ env.SOURCE_REPO }}"
-        LOGS_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-        GITLAB_RELEASE_URL="https://gitlab.com/RipperHybrid/ToolKit/-/releases/tag/toolkit-${BUILD_TAG}"
+          BUTTONS='[[{"text":"GitHub","url":"{release_url}","when":"has_release"},{"text":"GitLab","url":"{gitlab_release_url}","when":"has_gitlab"}],[{"text":"Logs","url":"{logs_url}","when":"has_logs"},{"text":"Repo","url":"{repo_url}"}]]'
 
-        bash_state() {
-          local name="$1" ok="$2" attempted="$3" verify="${4:-}" t="${5:-n/a}" icon state
-          if [ "$ok" = "true" ] && [ "$verify" != "false" ]; then
-            icon="✅"; state="Pass"
-          elif [ "$ok" = "true" ] && [ "$verify" = "false" ]; then
-            icon="❌"; state="Verify fail"
-          elif [ "$attempted" = "true" ]; then
-            icon="❌"; state="Fail"
-          else
-            icon="⏭️"; state="Skipped"
+          ARGS=(
+            metadata
+            --prefix "ToolKit"
+            --source-repo "$SOURCE_REPO"
+            --branch "$TARGET_BRANCH"
+            --target-commit "$TARGET_COMMIT"
+            --no-filename
+            --trigger "${TRIGGER_TYPE:-${{ github.event_name }}}"
+            --run-cleanup "$RUN_CLEANUP_INPUT"
+            --title-template "Android ARM64 Static Toolkit - {date}"
+            --tag-template "toolkit-{version}"
+            --notes-template "{body}"
+            --meta-field "Trigger={trigger}"
+            --meta-field "Date={date}"
+            --meta-field "Time={time}"
+            --meta-field "Build Time={runtime}"
+            --buttons "$BUTTONS"
+            --var "gitlab_release_url=${GITLAB_RELEASE_URL:-}"
+            --tg-notes-file "$GITHUB_WORKSPACE/tg_notes.md"
+            --write-json "$GITHUB_WORKSPACE/metadata.json"
+            --bundle-dir "$GITHUB_WORKSPACE/release-bundle"
+          )
+          if [ -n "${BUILD_VERSION:-}" ]; then
+            ARGS+=(--version "$BUILD_VERSION")
           fi
-          echo "$icon <b>$name</b> — $state ($t)"
-        }
-
-        RESULTS=""
-        RESULTS+="$(bash_state "GNU Bash" "${WEAPONX_OK:-}" "${BASH_ATTEMPTED:-}" "${BASH_VERIFY:-}" "${BASH_BUILD_TIME:-n/a}")"$'\\n'
-        RESULTS+="$(bash_state "inotifywait" "${INOTIFYWAIT_OK:-}" "${INOTIFY_ATTEMPTED:-}" "${INOTIFY_VERIFY:-}" "${INOTIFY_BUILD_TIME:-n/a}")"$'\\n'
-        RESULTS+="$(bash_state "inotifywatch" "${INOTIFYWATCH_OK:-}" "${INOTIFY_ATTEMPTED:-}" "${INOTIFY_VERIFY:-}" "${INOTIFY_BUILD_TIME:-n/a}")"$'\\n'
-        RESULTS+="$(bash_state "jq" "${JQ_OK:-}" "${JQ_ATTEMPTED:-}" "${JQ_VERIFY:-}" "${JQ_BUILD_TIME:-n/a}")"$'\\n'
-        RESULTS+="$(bash_state "zip" "${ZIP_OK:-}" "${ZIP_ATTEMPTED:-}" "${ZIP_VERIFY:-}" "${ZIP_BUILD_TIME:-n/a}")"$'\\n'
-        RESULTS+="$(bash_state "abx" "${ABX_OK:-}" "${ABX_ATTEMPTED:-}" "${ABX_VERIFY:-}" "${ABX_BUILD_TIME:-n/a}")"
-
-        if [ "${{ job.status }}" = "success" ]; then
-          RELEASE_BUTTON='{ "text": "Release 📦", "url": "'"${RELEASE_URL}"'", "style": "primary" },'
-          GITLAB_BUTTON='{ "text": "GitLab 📦", "url": "'"${GITLAB_RELEASE_URL}"'", "style": "primary" },'
-          check_ok() { if [ "$1" = "true" ]; then echo "Pass"; else echo "Fail"; fi; }
-
-          cat > /tmp/rich_payload.json <<EOF
-          {
-            "chat_id": "${CHAT_ID}",
-            "rich_message": {
-              "blocks": [
-                { "type": "heading", "text": "✅ Android ARM64 Static Toolkit", "size": 1 },
-                { "type": "paragraph", "text": "Status: Success\\nTrigger: ${TRIGGER_TYPE}\\nDate: ${BUILD_DATE}\\nTime: ${BUILD_TIME}" },
-                { "type": "divider" },
-                { "type": "heading", "text": "📦 Binaries Built", "size": 2 },
-                {
-                  "type": "table", "is_compact": true, "is_bordered": true,
-                  "cells": [
-                    [
-                      {"text": "Binary", "is_header": true, "align": "left"},
-                      {"text": "Version", "is_header": true, "align": "left"},
-                      {"text": "Size", "is_header": true, "align": "right"}
-                    ],
-                    [
-                      {"text": "GNU Bash"},
-                      {"text": "v${WEAPONX_VER}"},
-                      {"text": "${BASH_SIZE}", "align": "right"}
-                    ],
-                    [
-                      {"text": "inotifywait"},
-                      {"text": "v${INOTIFY_VER}"},
-                      {"text": "${INOTIFY_WAIT_SIZE}", "align": "right"}
-                    ],
-                    [
-                      {"text": "inotifywatch"},
-                      {"text": "v${INOTIFY_VER}"},
-                      {"text": "${INOTIFY_WATCH_SIZE}", "align": "right"}
-                    ],
-                    [
-                      {"text": "jq"},
-                      {"text": "v${JQ_VER}"},
-                      {"text": "${JQ_SIZE}", "align": "right"}
-                    ],
-                    [
-                      {"text": "zip"},
-                      {"text": "v${ZIP_VER}"},
-                      {"text": "${ZIP_SIZE}", "align": "right"}
-                    ],
-                    [
-                      {"text": "abx"},
-                      {"text": "v${ABX_VER}"},
-                      {"text": "${ABX_SIZE}", "align": "right"}
-                    ]
-                  ]
-                },
-                { "type": "divider" },
-                { "type": "heading", "text": "🔍 Verification", "size": 2 },
-                {
-                  "type": "table", "is_compact": true, "is_bordered": true,
-                  "cells": [
-                    [
-                      {"text": "Binary", "is_header": true, "align": "left"},
-                      {"text": "Status", "is_header": true, "align": "left"},
-                      {"text": "Build Time", "is_header": true, "align": "right"}
-                    ],
-                    [
-                      {"text": "GNU Bash"},
-                      {"text": "$(check_ok "${BASH_VERIFY:-false}")"},
-                      {"text": "${BASH_BUILD_TIME:-n/a}", "align": "right"}
-                    ],
-                    [
-                      {"text": "inotifywait"},
-                      {"text": "$(check_ok "${INOTIFY_VERIFY:-false}")"},
-                      {"text": "${INOTIFY_BUILD_TIME:-n/a}", "align": "right"}
-                    ],
-                    [
-                      {"text": "inotifywatch"},
-                      {"text": "Pass"},
-                      {"text": "${INOTIFY_BUILD_TIME:-n/a}", "align": "right"}
-                    ],
-                    [
-                      {"text": "jq"},
-                      {"text": "$(check_ok "${JQ_VERIFY:-false}")"},
-                      {"text": "${JQ_BUILD_TIME:-n/a}", "align": "right"}
-                    ],
-                    [
-                      {"text": "zip"},
-                      {"text": "$(check_ok "${ZIP_VERIFY:-false}")"},
-                      {"text": "${ZIP_BUILD_TIME:-n/a}", "align": "right"}
-                    ],
-                    [
-                      {"text": "abx"},
-                      {"text": "$(check_ok "${ABX_VERIFY:-false}")"},
-                      {"text": "${ABX_BUILD_TIME:-n/a}", "align": "right"}
-                    ]
-                  ]
-                },
-                { "type": "divider" },
-                { "type": "footer", "text": "Static aarch64 binaries built by GitHub Actions • Total build: ${DURATION}" },
-                {
-                  "type": "buttons",
-                  "align": "left",
-                  "buttons": [
-                    ${RELEASE_BUTTON}
-                    ${GITLAB_BUTTON}
-                    { "text": "Logs 📋", "url": "${LOGS_URL}", "style": "danger" },
-                    { "text": "Repo 🏠", "url": "${REPO_URL}", "style": "success" }
-                  ]
-                }
-              ]
-            }
-          }
-        EOF
-
-          HTTP_CODE=$(curl -s -o /tmp/tg_response.json -w "%{http_code}" \
-            -X POST \
-            -H "Content-Type: application/json" \
-            -d @/tmp/rich_payload.json \
-            "https://api.telegram.org/bot${BOT_TOKEN}/sendRichMessage")
-
-          echo "HTTP: $HTTP_CODE"
-          cat /tmp/tg_response.json
-
-          if ! grep -q '"ok":true' /tmp/tg_response.json; then
-            echo "::warning::sendRichMessage failed, falling back to sendMessage"
-            cat > /tmp/fallback_payload.json <<EOF
-          {
-            "chat_id": "${CHAT_ID}",
-            "text": "✅ <b>Android ARM64 Static Toolkit</b>\\n<b>Status:</b> Success\\n<b>Trigger:</b> ${TRIGGER_TYPE}\\n<b>Date:</b> ${BUILD_DATE}\\n<b>Time:</b> ${BUILD_TIME}\\n<b>Build duration:</b> ${DURATION}\\n\\n<a href=\\"${RELEASE_URL}\\">Release 📦</a> | <a href=\\"${GITLAB_RELEASE_URL}\\">GitLab 📦</a> | <a href=\\"${LOGS_URL}\\">Logs 📋</a> | <a href=\\"${REPO_URL}\\">Repo 🏠</a>",
-            "parse_mode": "HTML",
-            "disable_web_page_preview": true
-          }
-        EOF
-            curl -s -X POST \
-              -H "Content-Type: application/json" \
-              -d @/tmp/fallback_payload.json \
-              "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage"
+          if [ -n "${RELEASE_TAG:-}" ]; then
+            ARGS+=(--tag-name "$RELEASE_TAG")
           fi
-        else
-          cat > /tmp/tg_caption.txt <<EOF
-          ❌ <b>Android ARM64 Static Toolkit</b>
-          <b>Status:</b> Failed
-          <b>Trigger:</b> ${TRIGGER_TYPE}
-          <b>Date:</b> ${BUILD_DATE} ${BUILD_TIME}
-          <b>Build duration:</b> ${DURATION}
-
-          <b>Results:</b>
-          ${RESULTS}
-
-          📋 Full build log attached.
-          <a href="${LOGS_URL}">Run page</a> | <a href="${REPO_URL}">Repo 🏠</a>
-        EOF
-
-          HTTP_CODE=$(curl -s -o /tmp/tg_response.json -w "%{http_code}" \
-            --form-string "chat_id=${CHAT_ID}" \
-            -F "document=@/tmp/toolkit_build.log" \
-            --form-string "caption=$(cat /tmp/tg_caption.txt)" \
-            --form-string "parse_mode=HTML" \
-            "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument")
-          echo "HTTP: $HTTP_CODE"
-          cat /tmp/tg_response.json
-
-          if ! grep -q '"ok":true' /tmp/tg_response.json; then
-            echo "::warning::sendDocument failed, falling back to sendMessage"
-            curl -s -X POST \
-              -H "Content-Type: application/json" \
-              --data-urlencode "chat_id=${CHAT_ID}" \
-              --data-urlencode "text=$(cat /tmp/tg_caption.txt)" \
-              --data-urlencode "parse_mode=HTML" \
-              --data-urlencode "disable_web_page_preview=true" \
-              "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage"
+          if [ -f "$GITHUB_WORKSPACE/release_notes.md" ]; then
+            ARGS+=(--notes-file "$GITHUB_WORKSPACE/release_notes.md")
           fi
-        fi
+          for bin in weaponx inotifywait inotifywatch jq zip abx mkfs.fat mkfs.exfat mkfs.ntfs mke2fs THIRD_PARTY_NOTICES.txt; do
+            if [ -f "$GITHUB_WORKSPACE/out/$bin" ]; then
+              cp -f "$GITHUB_WORKSPACE/out/$bin" "$GITHUB_WORKSPACE/$bin"
+              ARGS+=(--asset "$bin")
+            fi
+          done
 
-    - name: Dispatch Cleanup
-      if: always()
-      env:
-        GH_TOKEN: ${{ secrets.GHTOKEN }}
-        REPO: ${{ github.repository }}
-        RUN_ID: ${{ github.run_id }}
-        REF: ${{ github.ref_name }}
-      run: |
-        gh workflow run cleanup.yml --repo "$REPO" \
-          -f "repo=$REPO" \
-          -f "run_id=$RUN_ID" \
-          -f "keep=$CLEANUP_KEEP" \
-          -f "branch=$REF" \
-        || echo "::warning::cleanup dispatch failed (build unaffected)"
+          python3 ../release.py "${ARGS[@]}"
+
+      - name: Publish directly (no cleanup)
+        if: ${{ always() && steps.metadata.outcome == 'success' && steps.metadata.outputs.run_cleanup == 'false' }}
+        env:
+          GH_TOKEN: ${{ secrets.GHTOKEN }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          TEST_CHAT_ID: ${{ secrets.TEST_BUILDS }}
+          MAIN_CHAT_ID: ${{ secrets.MAIN_BUILDS }}
+          CHAT_TARGET: ${{ env.CHAT_TARGET }}
+          STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            publish
+            --metadata-file "$GITHUB_WORKSPACE/metadata.json"
+            --bundle-dir "$GITHUB_WORKSPACE/release-bundle"
+            --status "$STATUS"
+            --start-ts-file /tmp/build_start_ts
+            --run-url "$RUN_URL"
+          )
+          for bin in weaponx inotifywait inotifywatch jq zip abx mkfs.fat mkfs.exfat mkfs.ntfs mke2fs THIRD_PARTY_NOTICES.txt; do
+            if [ -f "$GITHUB_WORKSPACE/$bin" ]; then
+              ARGS+=(--assets "$GITHUB_WORKSPACE/$bin")
+            fi
+          done
+          python3 release.py "${ARGS[@]}"
+
+      - name: Upload build output
+        if: ${{ always() && steps.metadata.outputs.run_cleanup != 'false' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          path: |
+            weaponx
+            inotifywait
+            inotifywatch
+            jq
+            zip
+            abx
+            mkfs.fat
+            mkfs.exfat
+            mkfs.ntfs
+            mke2fs
+            THIRD_PARTY_NOTICES.txt
+            metadata.json
+            release-bundle
+          if-no-files-found: ignore
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
+
+      - name: Dispatch Cleanup
+        if: ${{ always() && steps.metadata.outputs.run_cleanup != 'false' }}
+        env:
+          GH_TOKEN: ${{ secrets.GHTOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          REF: ${{ github.ref_name }}
+          KEEP: ${{ env.CLEANUP_KEEP }}
+          CHAT: ${{ env.CHAT_TARGET }}
+          RELEASE: ${{ steps.metadata.outcome == 'success' && 'true' || 'false' }}
+        run: |
+          gh workflow run cleanup.yml --repo "$REPO" \
+            -f "repo=$REPO" \
+            -f "run_id=$RUN_ID" \
+            -f "branch=$REF" \
+            -f "keep=$KEEP" \
+            -f "release=$RELEASE" \
+            -f "chat=$CHAT" \
+          || echo "::warning::cleanup dispatch failed (build unaffected)"

@@ -21,27 +21,23 @@ on:
           - ExBlocker
           - ExLooper
           - ExCraft
-          - Exfsx
+          - ExFsx
           - Master
           - custom
       custom_repo:
-        description: 'For repo only'
+        description: 'Repo if custom selected'
         required: false
         default: ''
       custom_branch:
-        description: 'For branch only'
+        description: 'Branch if custom selected'
         required: false
         default: ''
       target_commit:
         description: 'Commit SHA (optional)'
         required: false
         default: ''
-      cleanup_keep:
-        description: 'Runs to keep'
-        required: false
-        default: '0'
       prefix:
-        description: 'Name'
+        description: 'Display name / zip prefix (optional)'
         required: false
         default: ''
       tag:
@@ -52,6 +48,46 @@ on:
         options:
           - dev
           - release
+      chat:
+        description: 'Telegram target chat'
+        type: choice
+        required: true
+        default: 'auto'
+        options:
+          - auto
+          - test
+          - main
+      on_tag_exists:
+        description: 'If release tag exists'
+        type: choice
+        required: true
+        default: 'auto'
+        options:
+          - auto
+          - overwrite
+          - skip
+          - suffix
+      body_source:
+        description: 'Body override: commit, changelog, both, file:<path>'
+        required: false
+        default: ''
+      telegram_mode:
+        description: 'Telegram mode override (optional)'
+        required: false
+        default: ''
+      run_cleanup:
+        description: 'Cleanup runs (auto = repo config, false = publish directly)'
+        type: choice
+        required: true
+        default: 'auto'
+        options:
+          - 'auto'
+          - 'true'
+          - 'false'
+      cleanup_keep:
+        description: 'Runs to keep'
+        required: false
+        default: '0'
 
 permissions:
   contents: read
@@ -67,7 +103,6 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Resolve inputs
-        id: resolve
         env:
           IN_REPO: ${{ inputs.repo }}
           IN_CUSTOM_REPO: ${{ inputs.custom_repo }}
@@ -117,7 +152,6 @@ jobs:
           echo "prefix: $IN_PREFIX"
 
       - name: Checkout source
-        id: src
         uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
@@ -126,22 +160,35 @@ jobs:
           fetch-depth: 0
           path: src
 
-      - name: Start timer
-        run: date +%s > /tmp/build_start_ts
-
       - name: Metadata
         id: metadata
         working-directory: src
         env:
           TARGET_BRANCH: ${{ env.TARGET_BRANCH }}
           TARGET_COMMIT: ${{ inputs.target_commit }}
+          SOURCE_REPO: ${{ env.SOURCE_REPO }}
+          PREFIX: ${{ env.PREFIX }}
         run: |
-          PROP_FILE=$(find . -type f -name "module.prop" ! -path "*/target/*" | head -n 1)
-          if [ -z "$PROP_FILE" ]; then
-            echo "::error::module.prop not found"
-            exit 1
+          set -euo pipefail
+          PROP_FILE=$(find . -type f -name "module.prop" ! -path "*/target/*" | head -n 1 || true)
+          ARGS=(
+            metadata
+            --source-repo "$SOURCE_REPO"
+            --branch "$TARGET_BRANCH"
+            --target-commit "$TARGET_COMMIT"
+            --prefix "$PREFIX"
+            --tag "${{ inputs.tag }}"
+            --run-cleanup "${{ inputs.run_cleanup }}"
+            --write-json "$GITHUB_WORKSPACE/metadata.json"
+            --bundle-dir "$GITHUB_WORKSPACE/release-bundle"
+          )
+          if [ -n "$PROP_FILE" ]; then
+            ARGS+=(--module-prop "$PROP_FILE")
           fi
-          python3 ../release.py metadata --module-prop "$PROP_FILE" --prefix "${PREFIX}"
+          python3 ../release.py "${ARGS[@]}"
+
+      - name: Start timer
+        run: date +%s > /tmp/build_start_ts
 
       - name: Pre-build hook
         if: hashFiles('src/.github/build.sh') != ''
@@ -158,6 +205,7 @@ jobs:
           ZIP_NAME="${{ steps.metadata.outputs.filename }}"
           OUT_ZIP="../${ZIP_NAME}"
           STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
           echo "Staging: $STAGE"
 
           FALLBACK=(META-INF webroot customize.sh post-fs-data.sh module.prop uninstall.sh service.sh)
@@ -197,18 +245,20 @@ jobs:
 
           MISSING=()
           COPIED=()
-          for entry in "${PACK_LIST[@]}"; do
+          for raw_entry in "${PACK_LIST[@]}"; do
+            entry="${raw_entry%/}"
             case "$entry" in
-              /*|..|../*|*/..|*/../*)
-                echo "::warning::skipping unsafe path '$entry'"
-                MISSING+=("$entry")
+              ""|/*|..|../*|*/..|*/../*)
+                echo "::warning::skipping unsafe path '$raw_entry'"
+                MISSING+=("$raw_entry")
                 continue
                 ;;
             esac
 
             if [ -e "$entry" ]; then
-              mkdir -p "$STAGE/$(dirname "$entry")"
-              cp -a "$entry" "$STAGE/"
+              parent="$(dirname "$entry")"
+              mkdir -p "$STAGE/$parent"
+              cp -a "$entry" "$STAGE/$parent/"
               COPIED+=("$entry")
             else
               echo "::warning::missing '$entry' (skipping)"
@@ -222,7 +272,6 @@ jobs:
             exit 1
           fi
 
-          echo ""
           echo "Copied ${#COPIED[@]} / ${#PACK_LIST[@]} entries."
           if [ ${#MISSING[@]} -gt 0 ]; then
             echo "Missing (skipped): ${MISSING[*]}"
@@ -231,67 +280,76 @@ jobs:
           ( cd "$STAGE" && zip -r -q "$OLDPWD/$OUT_ZIP" . )
           echo "ZIP: $OUT_ZIP ($(du -h "$OUT_ZIP" | cut -f1))"
 
-      - name: Write metadata
-        if: ${{ always() && steps.src.outcome == 'success' }}
-        working-directory: src
+      - name: Publish directly (no cleanup)
+        if: ${{ always() && steps.metadata.outcome == 'success' && steps.metadata.outputs.run_cleanup == 'false' }}
         env:
-          VERSION: ${{ steps.metadata.outputs.version }}
-          FILENAME: ${{ steps.metadata.outputs.filename }}
-          RUN_NUMBER: ${{ github.run_number }}
-          RUN_ID: ${{ github.run_id }}
-          NAME_PREFIX: ${{ env.PREFIX }}
-          META_NAME: ${{ steps.metadata.outputs.name }}
-          TAG: ${{ inputs.tag }}
-          BRANCH: ${{ env.TARGET_BRANCH }}
-          SOURCE_REPO: ${{ env.SOURCE_REPO }}
+          GH_TOKEN: ${{ secrets.GHTOKEN }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          TEST_CHAT_ID: ${{ secrets.TEST_BUILDS }}
+          MAIN_CHAT_ID: ${{ secrets.MAIN_BUILDS }}
+          CHAT_TARGET: ${{ inputs.chat }}
+          ON_TAG_EXISTS: ${{ inputs.on_tag_exists }}
+          BODY_SOURCE: ${{ inputs.body_source }}
+          TELEGRAM_MODE: ${{ inputs.telegram_mode }}
+          STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ZIP_NAME: ${{ steps.metadata.outputs.filename }}
         run: |
-          NAME="$NAME_PREFIX"
-          if [ -z "$NAME" ]; then
-            NAME="$META_NAME"
-          fi
-          jq -n \
-            --arg commit_msg "$(git log -1 --pretty=%B)" \
-            --arg commit_hash "$(git rev-parse HEAD)" \
-            --arg commit_short "$(git rev-parse --short HEAD)" \
-            --arg commit_no "$(git rev-list --count HEAD)" \
-            --arg run_number "$RUN_NUMBER" \
-            --arg run_id "$RUN_ID" \
-            --arg version "$VERSION" \
-            --arg name "$NAME" \
-            --arg tag "$TAG" \
-            --arg branch "$BRANCH" \
-            --arg source_repo "$SOURCE_REPO" \
-            --arg filename "$FILENAME" \
-            '{commit_msg: $commit_msg, commit_hash: $commit_hash, commit_short: $commit_short, commit_no: $commit_no, run_number: $run_number, run_id: $run_id, version: $version, name: $name, tag: $tag, branch: $branch, source_repo: $source_repo, filename: $filename}' \
-            > "$GITHUB_WORKSPACE/metadata.json"
+          set -euo pipefail
+          ARGS=(
+            publish
+            --metadata-file "$GITHUB_WORKSPACE/metadata.json"
+            --bundle-dir "$GITHUB_WORKSPACE/release-bundle"
+            --status "$STATUS"
+            --start-ts-file /tmp/build_start_ts
+            --run-url "$RUN_URL"
+            --on-tag-exists "$ON_TAG_EXISTS"
+          )
+          [ -n "$ZIP_NAME" ] && [ -f "$GITHUB_WORKSPACE/$ZIP_NAME" ] && ARGS+=(--assets "$GITHUB_WORKSPACE/$ZIP_NAME")
+          [ -n "$BODY_SOURCE" ] && ARGS+=(--body-source "$BODY_SOURCE")
+          [ -n "$TELEGRAM_MODE" ] && ARGS+=(--telegram-mode "$TELEGRAM_MODE")
+          python3 release.py "${ARGS[@]}"
 
       - name: Upload build output
-        if: always()
+        if: ${{ always() && steps.metadata.outputs.run_cleanup != 'false' }}
         uses: actions/upload-artifact@v4
         with:
           name: build-output
           path: |
             ${{ steps.metadata.outputs.filename }}
             metadata.json
+            release-bundle
           if-no-files-found: ignore
           overwrite: true
           compression-level: 0
           retention-days: 14
 
       - name: Dispatch Cleanup
-        if: always()
+        if: ${{ always() && steps.metadata.outputs.run_cleanup != 'false' }}
         env:
           GH_TOKEN: ${{ secrets.GHTOKEN }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           REF: ${{ github.ref_name }}
           KEEP: ${{ inputs.cleanup_keep }}
-          RELEASE: ${{ steps.src.outcome == 'success' && 'true' || 'false' }}
+          RELEASE: ${{ steps.metadata.outcome == 'success' && 'true' || 'false' }}
+          CHAT: ${{ inputs.chat }}
+          ON_TAG_EXISTS: ${{ inputs.on_tag_exists }}
+          BODY_SOURCE: ${{ inputs.body_source }}
+          TELEGRAM_MODE: ${{ inputs.telegram_mode }}
         run: |
-          gh workflow run cleanup.yml --repo "$REPO" \
-            -f "repo=$REPO" \
-            -f "run_id=$RUN_ID" \
-            -f "branch=$REF" \
-            -f "keep=$KEEP" \
-            -f "release=$RELEASE" \
-          || echo "::warning::cleanup dispatch failed (build unaffected)"
+          ARGS=(
+            workflow run cleanup.yml --repo "$REPO"
+            -f "repo=$REPO"
+            -f "run_id=$RUN_ID"
+            -f "branch=$REF"
+            -f "keep=$KEEP"
+            -f "release=$RELEASE"
+            -f "chat=$CHAT"
+            -f "on_tag_exists=$ON_TAG_EXISTS"
+          )
+          [ -n "$BODY_SOURCE" ] && ARGS+=(-f "body_source=$BODY_SOURCE")
+          [ -n "$TELEGRAM_MODE" ] && ARGS+=(-f "telegram_mode=$TELEGRAM_MODE")
+          gh "${ARGS[@]}" || echo "::warning::cleanup dispatch failed (build unaffected)"

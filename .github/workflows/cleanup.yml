@@ -12,6 +12,7 @@ on:
           - actions
           - releases
           - both
+          - none
       repo:
         description: 'Repo'
         required: false
@@ -56,6 +57,33 @@ on:
         options:
           - 'false'
           - 'true'
+      chat:
+        description: 'Telegram target chat'
+        type: choice
+        required: false
+        default: 'auto'
+        options:
+          - 'auto'
+          - 'test'
+          - 'main'
+      on_tag_exists:
+        description: 'If release tag exists'
+        type: choice
+        required: false
+        default: 'auto'
+        options:
+          - 'auto'
+          - 'overwrite'
+          - 'skip'
+          - 'suffix'
+      body_source:
+        description: 'Telegram body override (optional)'
+        required: false
+        default: ''
+      telegram_mode:
+        description: 'Telegram mode override (optional)'
+        required: false
+        default: ''
 
 permissions:
   actions: write
@@ -83,29 +111,36 @@ jobs:
               core.setFailed('release=true requires run_id');
               return;
             }
-            let target = (inputs.repo || '').trim()
+            const cleanTarget = (inputs.repo || '').trim()
               .replace(/^https?:\/\/github\.com\//i, '')
               .replace(/\.git$/i, '')
               .replace(/^\/+|\/+$/g, '');
-            let owner, repo;
-            if (target && target.includes('/')) {
-              [owner, repo] = target.split('/').slice(0, 2);
-            } else {
-              ({ owner, repo } = context.repo);
-            }
+            const [owner, repo] = cleanTarget && cleanTarget.includes('/')
+              ? cleanTarget.split('/').slice(0, 2)
+              : [context.repo.owner, context.repo.repo];
+
             const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
             for (let i = 0; i < 60; i++) {
               const { data } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: runId });
               if (data.status === 'completed' && data.conclusion) {
                 core.setOutput('owner', owner);
                 core.setOutput('repo', repo);
-                core.info(`Run ${runId} in ${owner}/${repo} concluded: ${data.conclusion}`);
+                const seconds = Math.max(0, Math.round(
+                  (new Date(data.updated_at).getTime() - new Date(data.created_at).getTime()) / 1000
+                ));
+                const runtime = `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+                core.setOutput('status', data.conclusion === 'success' ? 'success' : 'failure');
+                core.setOutput('runtime', runtime);
+                core.setOutput('conclusion', data.conclusion);
+                core.info(`Run ${runId} in ${owner}/${repo} concluded: ${data.conclusion} (${runtime})`);
                 return;
               }
-              if (i === 0) core.info(`Run ${runId} in ${owner}/${repo} is still running. Checking every 5s for up to 5 min.`);
+              if (i === 0) {
+                core.info(`Run ${runId} in ${owner}/${repo} is still running. Checking every 5s for up to 5 min.`);
+              }
               await sleep(5000);
             }
-            core.setFailed(`Run ${runId} in ${owner}/${repo} did not reach a conclusion within 5 min. Nothing was sent.`);
+            core.setFailed(`Run ${runId} in ${owner}/${repo} did not reach a conclusion within 5 min.`);
 
       - name: Download build output
         uses: actions/download-artifact@v4
@@ -113,7 +148,7 @@ jobs:
           name: build-output
           path: build-output
           run-id: ${{ inputs.run_id }}
-          repository: ${{ inputs.repo }}
+          repository: ${{ steps.wait.outputs.owner }}/${{ steps.wait.outputs.repo }}
           github-token: ${{ secrets.GHTOKEN }}
 
       - name: Read build metadata
@@ -122,28 +157,24 @@ jobs:
           set -euo pipefail
           META=build-output/metadata.json
           if [ ! -f "$META" ]; then
-            echo "::error::build-output/metadata.json is missing; cannot publish a deferred release"
+            echo "::error::build-output/metadata.json is missing; cannot publish deferred release"
             exit 1
           fi
           NAME_VALUE=$(jq -r '.name // ""' "$META")
           FILENAME=$(jq -r '.filename // ""' "$META")
+          TAG_NAME=$(jq -r '.tag_name // ""' "$META")
           RUN_NUMBER=$(jq -r '.run_number // ""' "$META")
           STEM="${FILENAME%.zip}"
           if [ -z "$STEM" ]; then
-            SLUG=$(printf '%s' "$NAME_VALUE" | tr -cs '[:alnum:]' '-' | sed 's/^-*//; s/-*$//')
-            [ -n "$SLUG" ] || SLUG=module
-            STEM="${SLUG}-${RUN_NUMBER}"
+            STEM="${TAG_NAME:-${NAME_VALUE}-${RUN_NUMBER}}"
+            STEM=$(printf '%s' "$STEM" | tr -cs '[:alnum:]._-' '-' | sed 's/^-*//; s/-*$//')
+            [ -n "$STEM" ] || STEM="build-${RUN_NUMBER}"
           fi
-          for key in source_repo branch name version tag run_id; do
-            echo "$key=$(jq -r --arg k "$key" '.[$k] // ""' "$META")" >> "$GITHUB_OUTPUT"
-          done
           echo "stem=$STEM" >> "$GITHUB_OUTPUT"
-          if [ -n "$FILENAME" ]; then
-            echo "zip=build-output/$FILENAME" >> "$GITHUB_OUTPUT"
-          else
-            echo "zip=" >> "$GITHUB_OUTPUT"
-          fi
           echo "log_archive=$STEM-log-archive.zip" >> "$GITHUB_OUTPUT"
+          echo "source_repo=$(jq -r '.source_repo // ""' "$META")" >> "$GITHUB_OUTPUT"
+          echo "branch=$(jq -r '.branch // ""' "$META")" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r '.version // ""' "$META")" >> "$GITHUB_OUTPUT"
 
       - name: Fetch run logs
         id: logs
@@ -178,68 +209,67 @@ jobs:
           done
           echo "archive_ok=$ARCHIVE_OK" >> "$GITHUB_OUTPUT"
 
-      - name: Read run status
-        id: status
-        uses: actions/github-script@v7
-        with:
-          github-token: ${{ secrets.GHTOKEN }}
-          script: |
-            const inputs = context.payload.inputs || {};
-            const owner = '${{ steps.wait.outputs.owner }}';
-            const repo = '${{ steps.wait.outputs.repo }}';
-            const runId = Number(inputs.run_id);
-            const { data } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: runId });
-            const status = data.conclusion === 'success' ? 'success' : 'failure';
-            const seconds = Math.max(0, Math.round(
-              (new Date(data.updated_at).getTime() - new Date(data.created_at).getTime()) / 1000
-            ));
-            const runtime = `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-            core.setOutput('status', status);
-            core.setOutput('runtime', runtime);
-            core.setOutput('conclusion', data.conclusion || '');
-
       - name: Publish deferred release
         id: publish
         env:
           GH_TOKEN: ${{ secrets.GHTOKEN }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.TEST_BUILDS }}
-          SOURCE_REPO: ${{ steps.meta.outputs.source_repo }}
-          BRANCH: ${{ steps.meta.outputs.branch }}
-          NAME: ${{ steps.meta.outputs.name }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          STATUS: ${{ steps.status.outputs.status }}
-          RUNTIME: ${{ steps.status.outputs.runtime }}
-          ZIP: ${{ steps.meta.outputs.zip }}
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          TEST_CHAT_ID: ${{ secrets.TEST_BUILDS }}
+          MAIN_CHAT_ID: ${{ secrets.MAIN_BUILDS }}
+          CHAT_TARGET: ${{ inputs.chat || 'auto' }}
+          ON_TAG_EXISTS: ${{ inputs.on_tag_exists || 'auto' }}
+          BODY_SOURCE: ${{ inputs.body_source }}
+          TELEGRAM_MODE: ${{ inputs.telegram_mode }}
+          STATUS: ${{ steps.wait.outputs.status }}
+          RUNTIME: ${{ steps.wait.outputs.runtime }}
           LOG_ARCHIVE: ${{ steps.meta.outputs.log_archive }}
-          RUN_URL: ${{ github.server_url }}/${{ inputs.repo }}/actions/runs/${{ inputs.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ steps.wait.outputs.owner }}/${{ steps.wait.outputs.repo }}/actions/runs/${{ inputs.run_id }}
         run: |
-          python3 release.py publish --deferred \
-            --metadata-file build-output/metadata.json \
-            --source-repo "$SOURCE_REPO" \
-            --branch "$BRANCH" \
-            --name "$NAME" \
-            --version "$VERSION" \
-            --tag "$TAG" \
-            --status "$STATUS" \
-            --runtime "$RUNTIME" \
-            --zip "$ZIP" \
-            --log-archive "$LOG_ARCHIVE" \
+          set -euo pipefail
+          ARGS=(
+            publish --deferred
+            --metadata-file build-output/metadata.json
+            --bundle-dir build-output/release-bundle
+            --status "$STATUS"
+            --runtime "$RUNTIME"
             --run-url "$RUN_URL"
+            --on-tag-exists "$ON_TAG_EXISTS"
+          )
+
+          if [ -f "$LOG_ARCHIVE" ]; then
+            ARGS+=(--log-archive "$LOG_ARCHIVE")
+          fi
+          if [ -n "$BODY_SOURCE" ]; then
+            ARGS+=(--body-source "$BODY_SOURCE")
+          fi
+          if [ -n "$TELEGRAM_MODE" ]; then
+            ARGS+=(--telegram-mode "$TELEGRAM_MODE")
+          fi
+
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            if [ -f "build-output/$asset" ]; then
+              ARGS+=(--assets "build-output/$asset")
+            fi
+          done < <(jq -r '.assets[]? // empty' build-output/metadata.json)
+
+          python3 release.py "${ARGS[@]}"
 
       - name: Write release summary
         id: summary
         if: ${{ always() }}
         env:
           RELEASE_OK: ${{ steps.publish.outputs.release_ok }}
+          RELEASE_TAG: ${{ steps.publish.outputs.release_tag }}
+          RELEASE_URL: ${{ steps.publish.outputs.release_url }}
+          RELEASED_ASSETS: ${{ steps.publish.outputs.released_assets }}
           TELEGRAM_OK: ${{ steps.publish.outputs.telegram_ok }}
           TELEGRAM_DESCRIPTION: ${{ steps.publish.outputs.telegram_description }}
           ARCHIVE_OK: ${{ steps.logs.outputs.archive_ok }}
-          TARGET_REPO: ${{ inputs.repo }}
+          TARGET_REPO: ${{ steps.wait.outputs.owner }}/${{ steps.wait.outputs.repo }}
           RUN_ID: ${{ inputs.run_id }}
-          ZIP: ${{ steps.meta.outputs.zip }}
-          LOG_ARCHIVE: ${{ steps.meta.outputs.log_archive }}
         run: |
           ok=false
           if [ "$RELEASE_OK" = "true" ] && [ "$TELEGRAM_OK" = "true" ] && [ "$ARCHIVE_OK" = "true" ]; then
@@ -248,37 +278,36 @@ jobs:
           {
             echo "## Deferred release"
             echo "- Target run: $RUN_ID in $TARGET_REPO"
-            echo "- GitHub release: $([ "$RELEASE_OK" = "true" ] && echo ok || echo failed)"
+            echo "- GitHub release: $([ "$RELEASE_OK" = "true" ] && echo ok || echo failed)${RELEASE_TAG:+ ($RELEASE_TAG)}"
+            if [ -n "$RELEASE_URL" ]; then
+              echo "  - URL: $RELEASE_URL"
+            fi
             echo "- Telegram: $([ "$TELEGRAM_OK" = "true" ] && echo ok || echo failed)"
             if [ -n "$TELEGRAM_DESCRIPTION" ]; then
-              echo "  - Telegram description: $TELEGRAM_DESCRIPTION"
+              echo "  - Detail: $TELEGRAM_DESCRIPTION"
             fi
-            echo "- Files released:"
-            if [ "$RELEASE_OK" = "true" ] && [ -n "$ZIP" ] && [ -f "$ZIP" ]; then
-              echo "  - module zip: $(basename "$ZIP")"
+            echo "- Assets:"
+            if [ -n "$RELEASED_ASSETS" ]; then
+              IFS=',' read -ra asset_list <<< "$RELEASED_ASSETS"
+              for item in "${asset_list[@]}"; do
+                echo "  - $item"
+              done
             else
-              echo "  - module zip: not released"
+              echo "  - none"
             fi
-            if [ "$RELEASE_OK" = "true" ] && [ -n "$LOG_ARCHIVE" ] && [ -f "$LOG_ARCHIVE" ]; then
-              echo "  - log archive: $(basename "$LOG_ARCHIVE")"
-            else
-              echo "  - log archive: not released"
-            fi
-            gap=false
             if [ "$ARCHIVE_OK" != "true" ]; then
               echo "- Gap: build log archive was not fetched completely"
-              gap=true
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
-          if [ "$gap" = "true" ]; then
+          if [ "$ARCHIVE_OK" != "true" ]; then
             echo "::error::build log archive fetch incomplete"
             exit 1
           fi
 
   cleanup:
     needs: release
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && (inputs.cleanup || 'actions') != 'none' }}
     runs-on: ubuntu-latest
     steps:
       - name: Purge old workflow runs
@@ -297,56 +326,54 @@ jobs:
             const cleanFailed = String(inputs.clean_failed || 'false').toLowerCase() === 'true';
             core.info(`cleanup=${inputs.cleanup || '(empty)'} repo=${inputs.repo || '(default)'} branch=${branch || '(all)'} keep=${keep} clean_failed=${cleanFailed} release=${releaseRequested} run_id=${targetRunId || '(latest)'}`);
 
-            let target, owner, repo, isSelfRepo, runId, runs;
+            const cleanTarget = (inputs.repo || '').trim()
+              .replace(/^https?:\/\/github\.com\//i, '')
+              .replace(/\.git$/i, '')
+              .replace(/^\/+|\/+$/g, '');
+            const [owner, repo] = cleanTarget && cleanTarget.includes('/')
+              ? cleanTarget.split('/').slice(0, 2)
+              : [context.repo.owner, context.repo.repo];
+            const target = `${owner}/${repo}`;
+            const isSelfRepo = owner === context.repo.owner && repo === context.repo.repo;
+
+            let runs;
             try {
               const me = await github.rest.users.getAuthenticated();
               core.info(`Authenticated as: ${me.data.login} (${me.data.type})`);
 
-              target = (inputs.repo || '').trim()
-                .replace(/^https?:\/\/github\.com\//i, '')
-                .replace(/\.git$/i, '')
-                .replace(/^\/+|\/+$/g, '');
-              if (target && target.includes('/')) {
-                [owner, repo] = target.split('/').slice(0, 2);
-              } else {
-                ({ owner, repo } = context.repo);
-              }
-              target = `${owner}/${repo}`;
-              isSelfRepo = owner === context.repo.owner && repo === context.repo.repo;
-
               const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-              runId = Number(inputs.run_id);
-              if (!runId) {
+              let waitRunId = targetRunId;
+              if (!waitRunId) {
                 const { data } = await github.rest.actions.listWorkflowRunsForRepo({
                   owner, repo, per_page: 10
                 });
                 const latest = data.workflow_runs.find(r => !(isSelfRepo && r.id === self));
-                runId = latest?.id || 0;
-                if (runId && latest.status !== 'completed') {
-                  core.info(`No run_id given - waiting for latest run "${latest.name}" #${latest.run_number} (${runId}) to finish.`);
-                }
+                waitRunId = latest?.id || 0;
               }
 
-              if (runId) {
+              if (waitRunId) {
                 let concluded = null;
                 for (let i = 0; i < 60; i++) {
-                  const { data } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: runId });
-                  if (data.status === 'completed') { concluded = data; break; }
-                  if (i === 0) core.info(`Run ${runId} is still running - waiting (checks every 5s, max 5 min)...`);
+                  const { data } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: waitRunId });
+                  if (data.status === 'completed') {
+                    concluded = data;
+                    break;
+                  }
+                  if (i === 0) {
+                    core.info(`Run ${waitRunId} is still running - waiting (checks every 5s, max 5 min)...`);
+                  }
                   await sleep(5000);
                 }
                 if (concluded) {
-                  core.info(`Run ${runId} concluded: ${concluded.conclusion} - proceeding with purge.`);
+                  core.info(`Run ${waitRunId} concluded: ${concluded.conclusion} - proceeding with purge.`);
                 } else {
-                  core.warning(`Run ${runId} still running after 5 min - purging anyway (running run is skipped automatically).`);
+                  core.warning(`Run ${waitRunId} still running after 5 min - purging anyway.`);
                 }
               }
 
-              const listParams = { owner, repo, per_page: 100 };
               const allRuns = await github.paginate(
                 github.rest.actions.listWorkflowRunsForRepo,
-                listParams
+                { owner, repo, per_page: 100 }
               );
               runs = branch
                 ? allRuns.filter(run => run.head_branch === branch)
@@ -371,7 +398,7 @@ jobs:
             let deleted = 0;
             let failed = 0;
             const lines = [];
-            core.info(`Workflow groups: ${byWorkflow.size}.`);
+
             for (const [workflowId, group] of byWorkflow) {
               group.sort((a, b) =>
                 b.created_at.localeCompare(a.created_at) || b.run_number - a.run_number
@@ -419,14 +446,14 @@ jobs:
 
             await core.summary
               .addHeading(`Workflow run cleanup - ${target}`)
-              .addRaw(`Branch filter: ${branch || 'all'} • Keep per workflow: ${keep} • Clean failed: ${cleanFailed} • Deleted: ${deleted}`)
+              .addRaw(`Branch filter: ${branch || 'all'} | Keep per workflow: ${keep} | Clean failed: ${cleanFailed} | Deleted: ${deleted}`)
               .addSeparator()
               .addRaw(lines.join('\n'))
               .write();
 
             if (failed) core.setFailed(`Failed to delete ${failed} workflow run(s).`);
 
-      - name: Purge old releases (oldest first)
+      - name: Purge old releases
         if: ${{ (inputs.cleanup || 'actions') == 'releases' || (inputs.cleanup || 'actions') == 'both' }}
         uses: actions/github-script@v7
         with:
@@ -454,16 +481,13 @@ jobs:
               return;
             }
 
-            let target = (inputs.repo || '').trim()
+            const cleanTarget = (inputs.repo || '').trim()
               .replace(/^https?:\/\/github\.com\//i, '')
               .replace(/\.git$/i, '')
               .replace(/^\/+|\/+$/g, '');
-            let owner, repo;
-            if (target && target.includes('/')) {
-              [owner, repo] = target.split('/').slice(0, 2);
-            } else {
-              ({ owner, repo } = context.repo);
-            }
+            const [owner, repo] = cleanTarget && cleanTarget.includes('/')
+              ? cleanTarget.split('/').slice(0, 2)
+              : [context.repo.owner, context.repo.repo];
 
             const releases = await github.paginate(
               github.rest.repos.listReleases,
@@ -483,8 +507,7 @@ jobs:
               toDelete = releases.slice(0, want);
               orderLabel = 'newest first';
             } else {
-              const oldestFirst = releases.slice().reverse();
-              toDelete = oldestFirst.slice(0, want);
+              toDelete = releases.slice().reverse().slice(0, want);
             }
 
             let deleted = 0;
@@ -506,15 +529,15 @@ jobs:
                   }
                 }
                 deleted++;
-                lines.push(`- 🗑️ deleted release ${rel.tag_name} (${rel.created_at})${tagMsg}`);
+                lines.push(`- deleted release ${rel.tag_name} (${rel.created_at})${tagMsg}`);
               } catch (e) {
-                lines.push(`- ⚠️ failed to delete ${rel.tag_name}: ${e.message}`);
+                lines.push(`- failed to delete ${rel.tag_name}: ${e.message}`);
               }
             }
 
             await core.summary
               .addHeading(`Release cleanup - ${owner}/${repo}`)
-              .addRaw(`Requested: ${raw} • Delete tags: ${doTags} • Deleted: ${deleted} (${orderLabel})`)
+              .addRaw(`Requested: ${raw} | Delete tags: ${doTags} | Deleted: ${deleted} (${orderLabel})`)
               .addSeparator()
               .addRaw(lines.join('\n') || 'Nothing matched.')
               .write();
