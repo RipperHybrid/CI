@@ -1401,6 +1401,7 @@ def cmd_publish(args):
     if not source_repo:
         print("publish: source_repo is required", file=sys.stderr)
         sys.exit(1)
+    args.source_repo = source_repo
     branch = (args.branch or meta.get("branch") or "").strip()
     sha = str(meta.get("commit_hash") or run_git(["rev-parse", "HEAD"])).strip()
     if not sha:
