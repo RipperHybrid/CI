@@ -132,7 +132,7 @@ jobs:
             build-essential wget tar xz-utils unzip curl jq file pkg-config gettext \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user qemu-user-binfmt \
             autoconf automake libtool python3 python3-pip \
-            dosfstools exfatprogs ntfs-3g e2fsprogs util-linux
+            dosfstools exfatprogs ntfs-3g e2fsprogs util-linux libgcrypt20-dev
           if [ ! -x /usr/bin/qemu-aarch64-static ] && [ -x /usr/bin/qemu-aarch64 ]; then
             sudo ln -sf /usr/bin/qemu-aarch64 /usr/bin/qemu-aarch64-static
           fi
