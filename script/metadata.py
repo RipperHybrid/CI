@@ -14,7 +14,7 @@ def cmd_metadata(args):
     commit_msg = run_git(["log", "-1", "--pretty=%B"])
 
     config_path = args.config or find_first_existing(DEFAULT_CONFIG_PATHS)
-    config = normalize_config(load_json(config_path))
+    config = apply_mode_config(normalize_config(load_json(config_path)), args.tag)
     meta_overrides = collect_cli_overrides(args)
     if meta_overrides:
         config = dict(config)

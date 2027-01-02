@@ -205,6 +205,17 @@ def normalize_config(raw):
     return cfg
 
 
+def apply_mode_config(config, mode):
+    if not isinstance(config, dict):
+        return {}
+    mode_key = str(mode or "").strip().lower()
+    if mode_key and isinstance(config.get(mode_key), dict):
+        merged = dict(config)
+        merged.update(normalize_config(config[mode_key]))
+        return merged
+    return config
+
+
 def load_json(path):
     if not path or not os.path.isfile(path):
         return {}

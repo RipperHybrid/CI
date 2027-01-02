@@ -29,7 +29,10 @@ def cmd_publish(args):
             if found:
                 config_path = found
                 break
-    config = normalize_config(load_json(config_path))
+    config = apply_mode_config(
+        normalize_config(load_json(config_path)),
+        args.tag or meta.get("tag") or "dev",
+    )
     if isinstance(meta.get("overrides"), dict) and meta["overrides"]:
         merged = dict(config)
         merged.update(normalize_config(meta["overrides"]))

@@ -376,6 +376,6 @@ def resolve_body_source(source, config, values, search_dirs, prefer_notes=False)
     if lower == "template":
         tpl = config.get("notes_template" if prefer_notes else "tg_template") or ""
         return format_template(tpl, values).strip()
-    return mode
+    return format_template(mode, values)
 
 

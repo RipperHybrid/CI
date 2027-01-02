@@ -12,7 +12,37 @@ You do not have to touch it when versions change (like `10.0` to `10.1`). Placeh
 
 If the same setting is in more than one place, the winner is:
 
-`publish` flags > `metadata` flags > `.github/resources/release.json` > defaults
+`publish` flags > `metadata` flags > `release.json` mode block (`release` / `dev`) > `release.json` top level > defaults
+
+## Separate settings for release and dev builds
+
+If a repo wants different Telegram formatting, buttons, meta fields, or body text for `release` vs `dev` builds, add `"release"` and/or `"dev"` blocks inside `.github/resources/release.json`:
+
+```json
+{
+  "name": "My Project",
+  "banner": ".github/resources/banner.png",
+  "release": {
+    "telegram": "photo",
+    "body": "file:CHANGELOG.md",
+    "meta": { "Build Time": "{runtime}" },
+    "buttons": [
+      ["Download={release_url}"],
+      ["Logs={logs_url}", "Repo={repo_url}"]
+    ]
+  },
+  "dev": {
+    "telegram": "document",
+    "body": "- Artifact build completed on `{branch}`.",
+    "meta": { "Branch": "{branch}", "Build Time": "{runtime}" },
+    "buttons": [
+      ["Logs={logs_url}", "Repo={repo_url}"]
+    ]
+  }
+}
+```
+
+Whichever `--tag` is passed (`release` or `dev`) merges that block on top of the top-level fields. Any key supported at the top level works inside `"release"` and `"dev"`.
 
 ## Minimal release.json
 
